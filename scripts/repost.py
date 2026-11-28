@@ -60,16 +60,23 @@ LOCK_STALE_SECONDS = 600
 MAX_REPOSTS_PER_VIDEO = int(os.environ.get("MAX_REPOSTS_PER_VIDEO", "1"))
 CAPTION_SUFFIX = os.environ.get("CAPTION_SUFFIX", "")
 DRY_RUN = os.environ.get("DRY_RUN", "false").strip().lower() in ("1", "true", "yes")
-# "random", "most_liked" ya da "top_viewed_cycle" (izlenmesi en yüksekten
-# en düşüğe doğru; bir tur tüketilince baştan başlar). Düşük izlenmeli bir
-# video, deneme (trial) olarak yeniden paylaşılınca da düşük izlenecek diye
-# bir kural yok, bu yüzden alt sınır uygulanmıyor — tüm videolar dahil.
+# "random", "most_liked", "top_viewed_cycle" (izlenmesi en yüksekten en düşüğe
+# doğru; bir tur tüketilince baştan başlar) ya da "daily_top_plus_random"
+# (güncel kural: her gün 1 çok izlenen + 4-6 rastgele 300 bin altı video).
+# top_viewed_cycle'da alt sınır uygulanmıyor — tüm videolar dahil.
 MEDIA_SELECTION = os.environ.get("MEDIA_SELECTION", "random").strip().lower()
 MIN_VIEW_COUNT = int(os.environ.get("MIN_VIEW_COUNT", "0"))
+DAILY_TOP_MODE = "daily_top_plus_random"
+# daily_top_plus_random: bu izlenme ve üzeri "çok izlenen" sayılır (günde 1 tane,
+# en yüksekten aza doğru turla); bunun altındakiler rastgele havuzunu oluşturur.
+TOP_MIN_VIEWS = int(os.environ.get("TOP_MIN_VIEWS", "300000"))
+# Günün normal (rastgele) paylaşımlarına EK olarak her gün paylaşılan çok izlenen
+# video sayısı.
+DAILY_TOP_COUNT = 1
 TRIAL_REEL = os.environ.get("TRIAL_REEL", "false").strip().lower() in ("1", "true", "yes")
 # Günlük sert tavan — bu sayıya ulaşınca kalan çalıştırmalar indirme/işleme
 # yapmadan sessizce atlanır (elle tetiklemeler dahil).
-DAILY_PUBLISH_LIMIT = int(os.environ.get("DAILY_PUBLISH_LIMIT", "6"))
+DAILY_PUBLISH_LIMIT = int(os.environ.get("DAILY_PUBLISH_LIMIT", "7"))
 
 
 _known_secrets: set = set()
@@ -1228,7 +1235,7 @@ POSTING_WINDOW_END = (21, 0)     # TSİ
 
 
 def _within_posting_window() -> bool:
-    now = datetime.now(ZoneInfo("Europe/Istanbul"))
+    now = _tr_now()
     start = now.replace(hour=POSTING_WINDOW_START[0], minute=POSTING_WINDOW_START[1], second=0, microsecond=0)
     end = now.replace(hour=POSTING_WINDOW_END[0], minute=POSTING_WINDOW_END[1], second=0, microsecond=0)
     return start <= now <= end
@@ -1259,39 +1266,73 @@ def _minute_of_day(ts: int) -> int:
     return t.hour * 60 + t.minute
 
 
+def _slot_span_minutes() -> int:
+    (h1, m1), (h2, m2) = SLOT_RANGE
+    return (h2 * 60 + m2) - (h1 * 60 + m1)
+
+
+def _min_gap_minutes(target: int) -> int:
+    """Hedef paylaşım sayısına göre en az aralık (dakika). 4-7 paylaşımda
+    MIN_GAP_MINUTES (100); daha çoğunda aralığa sığacak kadar küçülür. Hem gün
+    planı hem çalışma anındaki aralık kontrolü AYNI değeri kullanır."""
+    return max(1, min(MIN_GAP_MINUTES, _slot_span_minutes() // max(1, target)))
+
+
+# Çalışma anında, iki GERÇEK paylaşım arasındaki en az süre planlanan aralıktan
+# bu kadar dakika az sayılır: yoklama 15 dk'da bir + en çok 4 dk bekleme
+# yüzünden bir paylaşım slotundan ~19 dk sonra çıkabilir; aralık tam
+# _min_gap_minutes olarak katı uygulanırsa bu gecikmeler zincirleme birikip
+# 7. paylaşımı 21:00'in ötesine itiyordu (300 günlük simülasyonda 2 gün).
+# Planlanan slotlar yine birbirinden en az _min_gap_minutes uzaktır; bu pay
+# yalnız art arda (biriken) slotların seri paylaşılmasını engelleyen
+# çalışma anı kontrolünü gevşetir.
+RUNTIME_GAP_GRACE_MINUTES = 20
+
+
+def _runtime_min_gap_seconds(target: int) -> int:
+    return max(1, _min_gap_minutes(target) - RUNTIME_GAP_GRACE_MINUTES) * 60
+
+
 def _plan_daily_slots(target: int, prev_slots: Optional[list] = None) -> list:
     """Günün paylaşım saatlerini (epoch saniye) günün ilk yoklamasında bir kez
     rastgele belirler: SLOT_RANGE'in tamamına dağılır, aralarında en az
-    MIN_GAP_MINUTES olur ve bir önceki günün saatlerinin
-    ±AVOID_PREV_DAY_MINUTES yakınına denk gelmez."""
+    _min_gap_minutes(target) olur ve bir önceki günün saatlerinin
+    ±AVOID_PREV_DAY_MINUTES yakınına denk gelmez.
+
+    Yapıcı yöntem: toplam "boşluk" (aralık − (n−1)×en_az_aralık) n rastgele
+    noktaya bölünüp i. noktaya i×en_az_aralık eklenir; böylece plan HER ZAMAN
+    geçerli çıkar (7 slotta rastgele-ret yöntemi neredeyse hiç başaramıyordu).
+    Dünün saatlerinden kaçınma sığmazsa kademeli gevşetilir ve loglanır."""
     now = _tr_now()
-    lo, hi = SLOT_RANGE
+    lo, _hi = SLOT_RANGE
     range_start = now.replace(hour=lo[0], minute=lo[1], second=0, microsecond=0)
-    range_end = now.replace(hour=hi[0], minute=hi[1], second=0, microsecond=0)
-    span = (range_end - range_start).total_seconds()
-    min_gap = MIN_GAP_MINUTES * 60
+    start_ts = int(range_start.timestamp())
+    span = _slot_span_minutes() * 60
+    gap = _min_gap_minutes(target) * 60
+    slack = span - (target - 1) * gap
     prev_minutes = [_minute_of_day(t) for t in (prev_slots or [])]
 
-    def ok(offsets: list, check_prev: bool) -> bool:
-        if any(b - a < min_gap for a, b in zip(offsets, offsets[1:])):
-            return False
-        if check_prev:
-            for o in offsets:
-                m = _minute_of_day(int(range_start.timestamp() + o))
-                if any(abs(m - pm) < AVOID_PREV_DAY_MINUTES for pm in prev_minutes):
-                    return False
-        return True
+    def sample() -> list:
+        pts = sorted(random.randint(0, slack) for _ in range(target))
+        return [start_ts + p + i * gap for i, p in enumerate(pts)]
 
-    # Önce dünün saatlerinden kaçınarak dene; (pratikte olmaz ama) bulamazsa
-    # yalnızca aralık kuralıyla yetin.
-    for check_prev in (True, False):
-        for _ in range(5000):
-            offsets = sorted(random.uniform(0, span) for _ in range(target))
-            if ok(offsets, check_prev):
-                return [int(range_start.timestamp() + o) for o in offsets]
-    seg = span / target
-    offsets = [seg * i + random.uniform(0, seg * 0.4) for i in range(target)]
-    return [int(range_start.timestamp() + o) for o in offsets]
+    def far_enough(slots: list, avoid_min: int) -> bool:
+        return all(
+            abs(_minute_of_day(t) - pm) >= avoid_min
+            for t in slots for pm in prev_minutes
+        )
+
+    if prev_minutes:
+        for avoid_min in (AVOID_PREV_DAY_MINUTES, 15, 5):
+            for _ in range(3000):
+                slots = sample()
+                if far_enough(slots, avoid_min):
+                    if avoid_min != AVOID_PREV_DAY_MINUTES:
+                        log(f"Not: dünün saatlerinden kaçınma ±{AVOID_PREV_DAY_MINUTES} dk yerine "
+                            f"±{avoid_min} dk'ya gevşetildi ({target} slot sığmadı).")
+                    return slots
+        log(f"Not: dünün saatlerinden kaçınma sığmadı ({target} slot), yalnızca aralık kuralı uygulandı.")
+    return sample()
 
 
 def _fmt_slots(slots: list) -> str:
@@ -1301,18 +1342,34 @@ def _fmt_slots(slots: list) -> str:
 
 def _decide_auto_batch_size(daily: dict) -> int:
     """Dış zamanlayıcı sık aralıklarla (ör. 15-30 dakikada bir) "yoklama"
-    yapıyor. Günün ilk yoklamasında o günün paylaşım sayısı (4-6) ve
-    saatleri rastgele planlanıyor; sonraki her yoklamada, saati gelmiş ama
-    henüz paylaşılmamış bir slot varsa TEK video paylaşılıyor. Böylece her
-    gün farklı saatlerde, aralıklı ve az sayıda paylaşım yapılıyor."""
+    yapıyor. Günün ilk yoklamasında o günün paylaşım sayısı ve saatleri
+    rastgele planlanıyor (4-6 normal; daily_top_plus_random modunda bunlara
+    EK 1 çok izlenen → 5-7); sonraki her yoklamada, saati gelmiş ama henüz
+    paylaşılmamış bir slot varsa TEK video paylaşılıyor. Böylece her gün
+    farklı saatlerde, aralıklı ve az sayıda paylaşım yapılıyor."""
     if "slots" not in daily:
-        daily["target"] = random.randint(*DAILY_TARGET_RANGE)
-        daily["slots"] = _plan_daily_slots(daily["target"], daily.get("prev_slots"))
-        log(f"Bugünün paylaşım planı ({daily['target']} video): {_fmt_slots(daily['slots'])} TSİ")
+        top_mode = MEDIA_SELECTION == DAILY_TOP_MODE
+        normal = random.randint(*DAILY_TARGET_RANGE)
+        target = normal + (DAILY_TOP_COUNT if top_mode else 0)
+        target = max(1, min(target, DAILY_PUBLISH_LIMIT))
+        daily["target"] = target
+        daily["slots"] = _plan_daily_slots(target, daily.get("prev_slots"))
+        if top_mode:
+            daily["top_slot_index"] = random.randrange(target)
+            daily.setdefault("top_done", False)
+            top_at = _fmt_slots([daily["slots"][daily["top_slot_index"]]])
+            log(f"Bugünün planı ({target} video, çok izlenen saat {top_at}): "
+                f"{_fmt_slots(daily['slots'])} TSİ")
+        else:
+            log(f"Bugünün paylaşım planı ({target} video): {_fmt_slots(daily['slots'])} TSİ")
 
     # Dış zamanlayıcı hatalı/geç tetiklerse bile gece paylaşım olmasın diye
     # SERT kontrol — pencere dışındaysa direkt 0.
     if not _within_posting_window():
+        return 0
+
+    # Günlük sert tavan (gate'te de uygulanır; ağır iş boşuna başlamasın).
+    if daily["count"] >= DAILY_PUBLISH_LIMIT:
         return 0
 
     now_ts = time.time()
@@ -1324,10 +1381,12 @@ def _decide_auto_batch_size(daily: dict) -> int:
         return 0
 
     # Yoklamalar bir süre atlanıp birden fazla slot birikmiş olsa bile art
-    # arda paylaşım yapmıyoruz; son paylaşımdan bu yana en az MIN_GAP_MINUTES
-    # geçmediyse bekleniyor (biriken slot sonraki yoklamalarda eritilir).
+    # arda paylaşım yapmıyoruz; son paylaşımdan bu yana en az aralık
+    # (planla AYNI taban değer, _min_gap_minutes; yoklama gecikmesi payı
+    # RUNTIME_GAP_GRACE_MINUTES düşülerek) geçmediyse bekleniyor (biriken slot
+    # sonraki yoklamalarda eritilir).
     last = daily.get("last_post_at")
-    if last and now_ts - last < MIN_GAP_MINUTES * 60:
+    if last and now_ts - last < _runtime_min_gap_seconds(daily.get("target", len(daily["slots"]))):
         return 0
 
     return 1
@@ -1432,8 +1491,10 @@ def _run() -> None:
         # top_viewed_cycle'ı sıfırdan, temiz bir turla başlatır.
         for entry in state.values():
             if isinstance(entry, dict):
-                entry.pop("last_cycle_used", None)
-        state.pop("_cycle", None)
+                for k in ("last_cycle_used", "last_top_cycle_used", "last_random_cycle_used"):
+                    entry.pop(k, None)
+        for k in ("_cycle", "_top_cycle", "_random_cycle"):
+            state.pop(k, None)
         state.pop("_history", None)
         save_state(state)
         log("Tur takibi sıfırlandı, bir sonraki çalıştırma en yüksek izlenmeliden başlayacak.")
@@ -1499,6 +1560,107 @@ def _run() -> None:
         log(f"Bu çalıştırmada toplam {posted_this_run} video paylaşıldı.")
 
 
+# ---------- daily_top_plus_random: günlük 1 çok izlenen + rastgele 300 bin altı ----------
+
+def _legacy_used_in_current_cycle(state: dict, vid: str) -> bool:
+    """Eski top_viewed_cycle turunda (state["_cycle"]) bu video zaten
+    paylaşılmış mı? Yeni modun ilk turuna geçişte son günlerde paylaşılanlar
+    hemen tekrar gelmesin diye kullanılır."""
+    entry = state.get(vid)
+    if not isinstance(entry, dict):
+        return False
+    if "last_cycle_used" in entry:
+        used_at = entry["last_cycle_used"]
+    elif entry.get("repost_count", 0) > 0:
+        used_at = 0  # eski mantıkla aynı: başka modla paylaşılmış → tur 0'da kullanıldı
+    else:
+        return False
+    return used_at >= state.get("_cycle", 0)
+
+
+def _pool_turn(state: dict, pool: list, cycle_key: str, used_key: str):
+    """Bir havuzun (çok izlenen ya da rastgele) tur durumunu state'i DEĞİŞTİRMEDEN
+    hesaplar. Döner: (bu turda kullanılmamış videolar, geçerli tur no, yazılacak
+    değişiklikler [(video_id|None, anahtar, değer)]). Hepsi kullanılmışsa tur +1
+    olur ve havuzun tamamı döner. Havuz ilk kez kullanılıyorsa (cycle_key yok) tur
+    1 olarak başlar; eski turda paylaşılmış videolar "1. turda kullanıldı" sayılır."""
+    changes = []
+    cycle = state.get(cycle_key)
+    used_at = {}
+    if cycle is None:
+        cycle = 1
+        changes.append((None, cycle_key, 1))
+        for v in pool:
+            if used_key not in state.get(v["id"], {}) and _legacy_used_in_current_cycle(state, v["id"]):
+                used_at[v["id"]] = 1
+                changes.append((v["id"], used_key, 1))
+    fresh = [
+        v for v in pool
+        if used_at.get(v["id"], state.get(v["id"], {}).get(used_key, 0)) < cycle
+    ]
+    if not fresh and pool:
+        cycle += 1
+        changes.append((None, cycle_key, cycle))
+        fresh = list(pool)
+    return fresh, cycle, changes
+
+
+def _apply_changes(state: dict, changes: list) -> None:
+    for vid, key, value in changes:
+        if vid is None:
+            state[key] = value
+        else:
+            entry = state.get(vid)
+            if not isinstance(entry, dict):
+                entry = {"repost_count": 0}
+            entry[key] = value
+            state[vid] = entry
+
+
+def _is_top_turn(daily: dict) -> bool:
+    """Şu paylaşım günün "çok izlenen" paylaşımı mı? Günde tam bir tane: plandaki
+    top_slot_index'e gelince (ya da o slot kaçmışsa — ör. havuz boştu — sonraki
+    ilk fırsatta, en geç son slotta). Plansız (elle) çalıştırmada günün ilk
+    paylaşımı çok izlenendir."""
+    if daily.get("top_done"):
+        return False
+    if "top_slot_index" not in daily:
+        return True
+    return daily.get("count", 0) >= daily["top_slot_index"]
+
+
+def _select_daily_top_plus_random(state: dict, videos: list, want_top: bool):
+    """Aday sırasını ve seçim bağlamını döndürür (state'e YAZMAZ; yazılacaklar
+    sel["changes"] içinde, DRY_RUN değilse çağıran uygular).
+    videos: kendi paylaşımlarımız elenmiş, view_count alanı dolu orijinal videolar."""
+    top_pool = sorted(
+        (v for v in videos if (v.get("view_count") or 0) >= TOP_MIN_VIEWS),
+        key=lambda v: v.get("view_count") or 0, reverse=True,
+    )
+    rand_pool = [v for v in videos if (v.get("view_count") or 0) < TOP_MIN_VIEWS]
+    log(f"İzlenmesi {TOP_MIN_VIEWS} ve üzeri video sayısı: {len(top_pool)} "
+        f"({TOP_MIN_VIEWS} altı: {len(rand_pool)}, toplam aday: {len(videos)})")
+
+    use_top = want_top
+    if want_top and not top_pool:
+        log(f"UYARI: {TOP_MIN_VIEWS} ve üzeri izlenmiş video yok; bu paylaşım rastgele havuzdan yapılacak.")
+        use_top = False
+    elif not want_top and not rand_pool:
+        log(f"UYARI: {TOP_MIN_VIEWS} altı izlenmiş video yok; bu paylaşım çok izlenen havuzundan yapılacak.")
+        use_top = True
+
+    if use_top:
+        ordered, cycle, changes = _pool_turn(state, top_pool, "_top_cycle", "last_top_cycle_used")
+        ordered.sort(key=lambda v: v.get("view_count") or 0, reverse=True)
+        sel = {"kind": "top", "cycle_key": "_top_cycle", "used_key": "last_top_cycle_used"}
+    else:
+        ordered, cycle, changes = _pool_turn(state, rand_pool, "_random_cycle", "last_random_cycle_used")
+        random.shuffle(ordered)
+        sel = {"kind": "random", "cycle_key": "_random_cycle", "used_key": "last_random_cycle_used"}
+    sel.update(cycle=cycle, changes=changes, is_daily_top=bool(want_top and use_top))
+    return ordered, sel
+
+
 def _post_one(state: dict, videos_all: list, posted_ids: set, daily: dict, already_posted_originals: set) -> bool:
     """Tek bir video seçer, indirir, işler ve (deneme modu değilse) paylaşır.
     Başarılı olursa state'i günceller ve True, uygun/indirilebilir video
@@ -1520,6 +1682,7 @@ def _post_one(state: dict, videos_all: list, posted_ids: set, daily: dict, alrea
         return False
 
     cycle = state.get("_cycle", 0)
+    sel = None  # yalnız daily_top_plus_random'da dolar
 
     if MEDIA_SELECTION == "top_viewed_cycle":
         # İzlenmesi en yüksekten en düşüğe doğru sırayla paylaşır (eşiğin
@@ -1552,6 +1715,13 @@ def _post_one(state: dict, videos_all: list, posted_ids: set, daily: dict, alrea
             cycle += 1
             state["_cycle"] = cycle
             ordered = pool
+    elif MEDIA_SELECTION == DAILY_TOP_MODE:
+        view_counts = get_view_counts(state, videos)
+        for v in videos:
+            v["view_count"] = view_counts.get(v["id"], 0) or 0
+        ordered, sel = _select_daily_top_plus_random(state, videos, _is_top_turn(daily))
+        if not DRY_RUN:  # DENEME MODUNDA state'e hiçbir şey yazılmaz
+            _apply_changes(state, sel["changes"])
     elif MEDIA_SELECTION == "most_liked":
         ordered = [v for v in videos if state.get(v["id"], {}).get("repost_count", 0) < MAX_REPOSTS_PER_VIDEO]
         ordered.sort(key=lambda v: v.get("like_count", 0), reverse=True)
@@ -1560,7 +1730,9 @@ def _post_one(state: dict, videos_all: list, posted_ids: set, daily: dict, alrea
         random.shuffle(ordered)
 
     if not ordered:
-        if MEDIA_SELECTION == "top_viewed_cycle":
+        if sel is not None:
+            log("Paylaşılacak uygun video kalmadı (çok izlenen ve rastgele havuzlar boş).")
+        elif MEDIA_SELECTION == "top_viewed_cycle":
             log(f"{MIN_VIEW_COUNT} üzeri izlenmeye sahip video bulunamadı.")
         else:
             log("Tüm videolar limit sayısı kadar remix'lenmiş. MAX_REPOSTS_PER_VIDEO'yu artırmayı düşünebilirsin.")
@@ -1583,7 +1755,11 @@ def _post_one(state: dict, videos_all: list, posted_ids: set, daily: dict, alrea
         # sağlıyoruz — video bir sonraki turda tekrar denenebilir.
         # DENEME MODUNDA state'e hiçbir şey yazılmaz (tekrar tekrar güvenle
         # test edilebilsin diye) — bu işaretleme de o kurala uyuyor.
-        if MEDIA_SELECTION == "top_viewed_cycle" and not DRY_RUN:
+        if DRY_RUN:
+            return
+        if sel is not None:
+            _apply_changes(state, [(v["id"], sel["used_key"], sel["cycle"])])
+        elif MEDIA_SELECTION == "top_viewed_cycle":
             entry = state.get(v["id"], {"repost_count": 0})
             entry["last_cycle_used"] = cycle
             state[v["id"]] = entry
@@ -1627,6 +1803,13 @@ def _post_one(state: dict, videos_all: list, posted_ids: set, daily: dict, alrea
         return False
 
     log(f"Seçilen video: {candidate['id']} ({candidate.get('permalink')})")
+    if sel is not None:
+        views = candidate.get("view_count") or 0
+        if sel["kind"] == "top":
+            left = len(ordered) - ordered.index(candidate) - 1
+            log(f"Çok izlenen turu #{sel['cycle']}: video {candidate['id']} (izlenme {views}), turda kalan {left}")
+        else:
+            log(f"Rastgele ({TOP_MIN_VIEWS} altı): video {candidate['id']} (izlenme {views})")
 
     # CAPTION_SUFFIX ayarlıysa paylaşımın tam metni olarak kullanılır (orijinal
     # caption'ın yerine geçer); ayarlı değilse orijinal caption aynen kullanılır.
@@ -1670,7 +1853,11 @@ def _post_one(state: dict, videos_all: list, posted_ids: set, daily: dict, alrea
     entry["last_reposted_at"] = int(time.time())
     if chosen_edit_params:
         entry["last_edit_params"] = chosen_edit_params
-    if MEDIA_SELECTION == "top_viewed_cycle":
+    if sel is not None:
+        entry[sel["used_key"]] = sel["cycle"]
+        if sel["is_daily_top"]:
+            daily["top_done"] = True
+    elif MEDIA_SELECTION == "top_viewed_cycle":
         entry["last_cycle_used"] = cycle
     state[candidate["id"]] = entry
     daily["count"] += 1

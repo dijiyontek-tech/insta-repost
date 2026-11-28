@@ -9,7 +9,7 @@ on:
   # Bunun yerine, dış bir zamanlayıcı servisi (cron-job.org) günde birçok kez
   # (ör. her 30-45 dakikada bir) GitHub API'sinin workflow_dispatch uç
   # noktasını "posts_per_run": "auto" ile çağırıyor — script günün ilk
-  # çağrısında o gün kaç video (4-6) paylaşılacağını ve 09:00-21:00 arasındaki saatlerini rastgele
+  # çağrısında o gün kaç video (4-6 rastgele + 1 çok izlenen) paylaşılacağını ve 09:00-21:00 arasındaki saatlerini rastgele
   # planlıyor, sonraki çağrılarda saati gelen slot için tek video paylaşıyor
   # (bkz. _decide_auto_batch_size). Saatler her gün farklı çıkıyor.
   workflow_dispatch:
@@ -22,10 +22,11 @@ on:
         description: "Hangi video seçilsin"
         type: choice
         options:
+          - daily_top_plus_random
           - top_viewed_cycle
           - random
           - most_liked
-        default: top_viewed_cycle
+        default: daily_top_plus_random
       reset_cycle:
         description: "Bakım: tur takibini sıfırla (video seçmez, paylaşım yapmaz)"
         type: boolean
@@ -53,14 +54,16 @@ env:
   GITHUB_TOKEN: ${{ github.token }}
   CAPTION_SUFFIX: ${{ vars.CAPTION_SUFFIX }}
   MAX_REPOSTS_PER_VIDEO: "1"
-  # Günlük hedef script içinde her gün rastgele 4-6 seçiliyor
-  # (DAILY_TARGET_RANGE); bu, elle tetiklemeler dahil asla
-  # aşılmayacak SERT tavan. (Eskiden ~25/gün paylaşıyorduk, Instagram
-  # "otomatik davranış" uyarısı verdi.)
-  DAILY_PUBLISH_LIMIT: "6"
+  # Günlük hedef script içinde her gün rastgele 4-6 normal + 1 çok izlenen
+  # = 5-7 seçiliyor (DAILY_TARGET_RANGE + DAILY_TOP_COUNT); bu, elle
+  # tetiklemeler dahil asla aşılmayacak SERT tavan. (Eskiden ~25/gün
+  # paylaşıyorduk, Instagram "otomatik davranış" uyarısı verdi.)
+  DAILY_PUBLISH_LIMIT: "7"
   DRY_RUN: ${{ inputs.dry_run }}
-  MEDIA_SELECTION: ${{ inputs.media_selection || 'top_viewed_cycle' }}
+  MEDIA_SELECTION: ${{ inputs.media_selection || 'daily_top_plus_random' }}
   MIN_VIEW_COUNT: "0"
+  # daily_top_plus_random: bu izlenme ve üzeri "çok izlenen" sayılır.
+  TOP_MIN_VIEWS: "300000"
   RESET_CYCLE: ${{ inputs.reset_cycle || 'false' }}
   TARGET_MEDIA_ID: ${{ inputs.target_media_id || '' }}
   SYNC_LIBRARY: ${{ inputs.sync_library || 'false' }}
@@ -76,7 +79,7 @@ env:
 jobs:
   # ÖNEMLİ (Actions dakika kotası): repo private olduğu için her iş, süresi
   # yukarı yuvarlanarak dakika kotasından düşüyor. Dış zamanlayıcı günde ~56
-  # kez tetikliyor ama yalnızca 4-6 tanesinde paylaşım yapılıyor; bu yüzden
+  # kez tetikliyor ama yalnızca 5-7 tanesinde paylaşım yapılıyor; bu yüzden
   # önce bu hafif "gate" işi (~15 sn) paylaşım gerekip gerekmediğine karar
   # veriyor, ağır kurulum (ffmpeg vb.) yalnızca gerekiyorsa çalışıyor.
   gate:

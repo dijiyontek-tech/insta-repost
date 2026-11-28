@@ -11,7 +11,7 @@ yöntemlerine göre çok daha düşüktür.
 
 1. GitHub Actions her gün belirlediğin saatte tetiklenir.
 2. Script, Graph API üzerinden kendi hesabındaki videoları listeler.
-3. Daha önce (limitten az) remix'lenmemiş bir video seçer, indirir.
+3. Günlük paylaşım kuralına göre (aşağıya bak) bir video seçer, indirir.
 4. `ffmpeg` ile renk/kontrast/keskinlik/vinyet oynatır + hafif hız değişimi
    uygular (yatay çevirme kasıtlı olarak kullanılmıyor — videonun içine
    gömülü yazıları ters/okunmaz hale getiriyordu).
@@ -22,6 +22,29 @@ yöntemlerine göre çok daha düşüktür.
 7. Hangi orijinal videonun kaç kez remix'lendiğini `state/processed.json`
    içinde (Supabase Storage'ta) tutar, böylece aynı video art arda
    kullanılmaz.
+
+## Günlük paylaşım kuralı
+
+Günde **5-7 video** paylaşılır, hepsi 09:00-20:40 arasına rastgele dağıtılan
+saatlerde (her gün farklı saatler, iki paylaşım arası en az ~100 dakika):
+
+- **1 tane "çok izlenen" video** — izlenmesi **300.000 ve üzeri** olan
+  videolar arasından, **en çok izlenenden aza doğru** sırayla; her gün bir
+  sonraki gelir. Bu videoların hepsi sırayla paylaşılınca tur başa döner ve
+  yine en yüksekten başlar.
+- **4-6 tane rastgele video** — yalnızca izlenmesi **300.000'in altında** olan
+  videolar arasından rastgele seçilir. Aynı video, hepsi bir kez
+  paylaşılmadan tekrar gelmez (onun da kendi turu vardır).
+- Çok izlenen videonun günün hangi paylaşımı olacağı her gün rastgele
+  belirlenir. Bir havuz boşsa (ör. hiç 300 bin üstü video yok) paylaşım
+  diğer havuzdan yapılır, gün boş geçmez.
+- Günlük sert tavan 7 paylaşımdır (`DAILY_PUBLISH_LIMIT`).
+
+Ayarlar: `MEDIA_SELECTION=daily_top_plus_random` (iş akışının varsayılanı;
+eski `top_viewed_cycle`, `random`, `most_liked` modları elle çalıştırmada
+seçilebilir), eşik `TOP_MIN_VIEWS` (varsayılan `300000`). Eski moddan
+geçişte, eski turda son günlerde paylaşılmış videolar yeni turda "kullanıldı"
+sayılır, yani hemen tekrar gelmez.
 
 ## Kurulum
 
@@ -145,7 +168,7 @@ pratikte hiç dolmuyor. `gate` işi Instagram'a gitmez, yenileme yapmaz.
 ## Riskler / bilinmesi gerekenler
 
 - Instagram günlük paylaşım sayısına limit koyuyor (hesaba göre
-  genelde 25-50 arası) — günde 1 paylaşımla bu asla sorun olmaz.
+  genelde 25-50 arası) — günde 5-7 paylaşımla bu sorun olmaz.
 - Uzun ömürlü token'lar ~60 günde sona eriyor; ama sistem token'ı kendisi
   yeniliyor (aşağıya bak). Yalnızca sistem 60 gün hiç çalışmazsa token
   ölür ve sırrı elle yenilemen gerekir.
