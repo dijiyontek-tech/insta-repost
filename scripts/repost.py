@@ -1716,10 +1716,19 @@ def _upload_error_is_video_specific(exc: Exception) -> bool:
     return "payload too large" in str(getattr(resp, "text", "")).lower()
 
 
-def _post_one(state: dict, videos_all: list, posted_ids: set, daily: dict, already_posted_originals: set) -> bool:
+# Bir video FARKLI yoklamalarda bu kadar kez indirilemezse (altyapı hatası
+# sayılmaz: yalnız "indirilemedi" sonucu) o turda "denendi" işaretlenir ve sıra
+# bir sonrakine geçer. Başarılı bir indirme sayacı sıfırlar.
+DOWNLOAD_FAIL_LIMIT = 3
+
+
+def _post_one(state: dict, videos_all: list, posted_ids: set, daily: dict, already_posted_originals: set,
+              force_normal: bool = False) -> bool:
     """Tek bir video seçer, indirir, işler ve (deneme modu değilse) paylaşır.
     Başarılı olursa state'i günceller ve True, uygun/indirilebilir video
-    kalmadıysa False döner."""
+    kalmadıysa False döner. force_normal: daily_top_plus_random'da günün çok
+    izleneni için bu çağrıda çok izlenen havuzuna bakma (aynı yoklamada top
+    havuzunun tüm adayları başarısız olunca normal paylaşıma düşmek için)."""
     # Kendi attığımız (remix'lenmiş) videoları asla yeniden kaynak olarak
     # seçme — hem daha önce paylaştığımız medya ID'lerini hem de sabit
     # caption'ımızla eşleşen videoları eliyoruz (ikisi de kendi paylaşımımız
@@ -1780,7 +1789,7 @@ def _post_one(state: dict, videos_all: list, posted_ids: set, daily: dict, alrea
         videos = [v for v in videos if view_counts.get(v["id"]) is not None]
         for v in videos:
             v["view_count"] = view_counts[v["id"]]
-        ordered, sel = _select_daily_top_plus_random(state, videos, _is_top_turn(daily))
+        ordered, sel = _select_daily_top_plus_random(state, videos, False if force_normal else _is_top_turn(daily))
         if not DRY_RUN:  # DENEME MODUNDA state'e hiçbir şey yazılmaz
             _apply_changes(state, sel["changes"])
     elif MEDIA_SELECTION == "most_liked":
@@ -1837,12 +1846,36 @@ def _post_one(state: dict, videos_all: list, posted_ids: set, daily: dict, alrea
     # Böylece kısa bir kesinti tur sırasını bozmaz (T01'e geri dönmez).
     pending_marks = []
     marked_now = False
+    counts_changed = False
+
+    def _bump_download_fail(v) -> bool:
+        """İndirilemedi sayacını artırır (DENEME MODUNDA yazmaz); sınıra gelince
+        videoyu bu turda 'denendi' işaretler. State değiştiyse True."""
+        if DRY_RUN:
+            return False
+        entry = state.get(v["id"])
+        if not isinstance(entry, dict):
+            entry = {"repost_count": 0}
+        n = entry.get("download_fail_count", 0) + 1
+        if n >= DOWNLOAD_FAIL_LIMIT:
+            log(f"UYARI: {v['id']} {n} ayrı yoklamada indirilemedi, bu turda atlanıyor.")
+            entry.pop("download_fail_count", None)
+            state[v["id"]] = entry
+            _mark_attempted(v)
+        else:
+            entry["download_fail_count"] = n
+            state[v["id"]] = entry
+        return True
+
     for v in ordered:
         data = fetch_video_bytes_cached(v)
         if not data:
             log(f"UYARI: {v['id']} indirilemedi, sıradaki video deneniyor.")
             pending_marks.append(v)
+            counts_changed = _bump_download_fail(v) or counts_changed
             continue
+        if not DRY_RUN and isinstance(state.get(v["id"]), dict) and "download_fail_count" in state[v["id"]]:
+            del state[v["id"]]["download_fail_count"]  # başarılı indirme sayacı sıfırlar
 
         with tempfile.TemporaryDirectory() as tmp:
             src = Path(tmp) / "source.mp4"
@@ -1876,12 +1909,25 @@ def _post_one(state: dict, videos_all: list, posted_ids: set, daily: dict, alrea
         log("Uygun videolardan hiçbiri indirilip işlenemedi.")
         if pending_marks:
             log(f"{len(pending_marks)} video indirilemedi ve başka video işlenemedi: altyapı sorunu sayıldı, "
-                "bu videolar turda 'denendi' işaretlenmedi.")
-        if marked_now and not DRY_RUN:
-            # Videoya özgü kalıcı hataların "bu turda denendi" işaretini kalıcı
-            # hale getiriyoruz — yoksa bir sonraki çalıştırmada aynı video yine
-            # tek aday olarak kalıp turu tıkamaya devam eder.
-            save_state(state)
+                "bu videolar turda hemen 'denendi' işaretlenmedi (sayaç: "
+                f"{DOWNLOAD_FAIL_LIMIT} ayrı yoklamada indirilemezse işaretlenir).")
+        if (marked_now or counts_changed) and not DRY_RUN:
+            # Videoya özgü kalıcı hataların "bu turda denendi" işaretini ve indirme
+            # başarısızlık sayaçlarını kalıcı hale getiriyoruz — yoksa bir sonraki
+            # çalıştırmada aynı video yine tek aday olarak kalıp turu tıkamaya
+            # devam eder. Kayıt başarısız olursa (altyapı) çalıştırma düşmesin.
+            try:
+                save_state(state)
+            except requests.RequestException as exc:
+                log(f"UYARI: durum kaydedilemedi ({exc}); sayaçlar bir sonraki başarılı kayıtta yazılır.")
+        if sel is not None and sel["is_daily_top"] and not force_normal:
+            # Çok izlenen havuzunun TÜM adayları başarısız oldu: gün boş geçmesin,
+            # AYNI yoklamada normal (300 bin altı rastgele) paylaşıma düş. Günün
+            # çok izleneni beklemede kalır (sonraki yoklamalarda ya da "sığmıyorsa
+            # şimdi" kuralıyla yeniden denenir).
+            log("Çok izlenen havuzunun hiçbir adayı işlenemedi; bu yoklamada normal (rastgele) paylaşıma düşülüyor, "
+                "günün çok izleneni beklemede.")
+            return _post_one(state, videos_all, posted_ids, daily, already_posted_originals, force_normal=True)
         return False
 
     # Bu yoklamada sonradan bir video başarıyla işlendi → altyapı sağlam; daha

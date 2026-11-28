@@ -742,3 +742,106 @@ def test_tam_300000_cok_izlenen_299999_rastgele(env):
         ordered, sel = repost._select_daily_top_plus_random({}, [dict(v) for v in vids], want_top)
         assert [v["id"] for v in ordered] == [want_id]
         assert sel["kind"] == ("top" if want_top else "random")
+
+
+# ---------- 10. Top adaylarının hepsi kalıcı indirilemiyor: yedek + sayaç ----------
+
+def _top_dead(env):
+    """T* (çok izlenen) videolar kalıcı olarak indirilemiyor; L* sağlam."""
+    env.mp.setattr(repost, "fetch_video_bytes_cached", lambda v: None if v["id"].startswith("T") else b"x")
+
+
+def test_tum_top_adaylar_indirilemezse_ayni_yoklamada_normal_paylasim(env, capsys):
+    _top_dead(env)
+    state = {}
+    daily = new_daily(count=0, target=5, top_slot_index=0, top_done=False)
+    ok, chosen = post(env, state, daily)
+    assert ok and chosen.startswith("L")          # gün boş geçmedi
+    assert daily["count"] == 1                    # normal paylaşım sayıldı
+    assert daily["top_done"] is False             # günün topu beklemede
+    assert "normal (rastgele) paylaşıma düşülüyor" in capsys.readouterr().out
+    assert all(state[f"T{i}"]["download_fail_count"] == 1 for i in range(1, 6))
+    # top beklemede: sonraki yoklamada yine top denenir (indirme düzelince T1)
+    env.mp.setattr(repost, "fetch_video_bytes_cached", lambda v: b"x")
+    ok, chosen = post(env, state, daily)
+    assert ok and chosen == "T1" and daily["top_done"] is True
+    assert "download_fail_count" not in state["T1"]  # başarı sayacı sıfırladı
+
+
+def test_uc_ayri_yoklamada_indirilemeyen_video_turda_atlanir(env):
+    """Tur sonunda yalnız T1 kalmış ve kalıcı indirilemiyor: 3 ayrı yoklamadan
+    sonra T1 'denendi' olur, tur ilerler; azalan sıra korunur (yeni turda T1 sonra T2...)."""
+    env.mp.setattr(repost, "fetch_video_bytes_cached", lambda v: None if v["id"] == "T1" else b"x")
+    state = {"_top_cycle": 1, **{f"T{i}": {"repost_count": 1, "last_top_cycle_used": 1} for i in range(2, 6)}}
+    for poll in (1, 2):
+        daily = new_daily(count=0, target=5, top_slot_index=0, top_done=False)
+        ok, chosen = post(env, state, daily)
+        assert ok and chosen.startswith("L") and daily["top_done"] is False  # her yoklama normal paylaşım
+        assert state["T1"]["download_fail_count"] == poll
+        assert "last_top_cycle_used" not in state["T1"]
+    daily = new_daily(count=0, target=5, top_slot_index=0, top_done=False)
+    ok, chosen = post(env, state, daily)
+    assert ok and chosen.startswith("L")
+    assert state["T1"]["last_top_cycle_used"] == 1 and "download_fail_count" not in state["T1"]
+    # tur ilerledi: yeni tur 2'de T1 yine ilk sırada denenir, indirilemez, T2 gelir (azalan sıra)
+    daily = new_daily(count=0, target=5, top_slot_index=0, top_done=False)
+    ok, chosen = post(env, state, daily)
+    assert ok and chosen == "T2" and state["_top_cycle"] == 2
+    ok, chosen = post(env, state, new_daily(count=0, target=5, top_slot_index=0, top_done=False))
+    assert chosen == "T3"
+
+
+def test_tum_top_kalici_olu_uc_yoklamada_tur_ilerler_sira_azalan(env):
+    """Tüm top adaylar 3 yoklama indirilemiyor → hepsi turda 'denendi'; yoklama 4'te
+    indirme düzelince yeni turda en yüksekten (T1) başlar."""
+    _top_dead(env)
+    state = {}
+    for _ in range(3):
+        daily = new_daily(count=0, target=5, top_slot_index=0, top_done=False)
+        ok, chosen = post(env, state, daily)
+        assert ok and chosen.startswith("L")
+    assert all(state[f"T{i}"]["last_top_cycle_used"] == 1 for i in range(1, 6))
+    env.mp.setattr(repost, "fetch_video_bytes_cached", lambda v: b"x")
+    picks = []
+    for _ in range(5):
+        daily = new_daily(count=0, target=5, top_slot_index=0, top_done=False)
+        ok, chosen = post(env, state, daily)
+        picks.append(chosen)
+    assert picks == ["T1", "T2", "T3", "T4", "T5"] and state["_top_cycle"] == 2
+
+
+def test_supabase_kesintisi_indirme_sayacini_artirmaz(env):
+    env.mp.setattr(repost, "upload_video", lambda d, n: (_ for _ in ()).throw(_http_error(503)))
+    state = {}
+    for _ in range(6):
+        daily = new_daily(count=0, target=5, top_slot_index=0, top_done=False)
+        ok, _c = post(env, state, daily)
+        assert ok is False
+    assert not any("download_fail_count" in e for e in state.values() if isinstance(e, dict))
+    assert _used_marks(state, "last_top_cycle_used") == {}
+
+
+def test_dry_run_indirme_sayaci_yazmaz(env):
+    env.mp.setattr(repost, "DRY_RUN", True)
+    _top_dead(env)
+    state = {}
+    snap = copy.deepcopy(state)
+    ok, _c = post(env, state, new_daily(count=0, target=5, top_slot_index=0, top_done=False))
+    assert state == snap and env.saves == []
+
+
+def test_top_kalici_olu_cok_gun_normal_paylasimlar_surer(env):
+    """Çok günlük (hızlı) senaryo: tüm top adaylar kalıcı indirilemiyor. Her gün 5
+    paylaşım da yapılır (normal), duraksama yok; top ilk 3 yoklamadan sonra turda atlanır."""
+    _top_dead(env)
+    state = {}
+    for day in range(6):
+        daily = new_daily(count=0, target=5, top_slot_index=0, top_done=False)
+        n = 0
+        for _ in range(5):
+            ok, chosen = post(env, state, daily)
+            if ok:
+                n += 1
+        assert n == 5, f"gün {day}: {n} paylaşım"
+        assert daily["top_done"] is False
+    assert state["_top_cycle"] >= 2  # tur ilerledi, T01'de takılı kalmadı
