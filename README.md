@@ -43,10 +43,9 @@ yöntemlerine göre çok daha düşüktür.
    token'ı üret: `instagram_basic`, `instagram_content_publish`,
    `pages_show_list`, `pages_read_engagement`.
 7. Bu kısa ömürlü token'ı, aynı Explorer'daki "Access Token Debugger" ile
-   **uzun ömürlü (60 gün) token**'a çevir. Tam otomasyon için 60 günde bir
-   yenilemen gerekecek — istersen ileride bunu da otomatikleştirebiliriz
-   (System User token ile süresiz erişim mümkün, Business Manager
-   gerektirir).
+   **uzun ömürlü (60 gün) token**'a çevir. Bu token'ı bir kez GitHub
+   sırrına (`IG_ACCESS_TOKEN`) girmen yeter; sonrasını sistem kendisi yeniler
+   (bkz. "Erişim anahtarı otomatik yenileme").
 8. `IG_BUSINESS_ACCOUNT_ID`'ni bulmak için:
    `GET /me/accounts` → sayfanı bul → o sayfa için
    `GET /{page-id}?fields=instagram_business_account` → dönen ID budur.
@@ -92,6 +91,37 @@ Instagram'a paylaşılır.
 Zamanlanmış (cron) çalıştırmalar her zaman gerçek paylaşım yapar, deneme
 modunda çalışmaz — deneme modu yalnızca elle tetiklemede kullanılır.
 
+## Erişim anahtarı otomatik yenileme
+
+Instagram Login anahtarları 60 gün geçerli ve süresiz türü yok; ama geçerli
+(en az 24 saatlik) bir anahtar `refresh_access_token` ile her seferinde yeni
+60 günlük anahtara çevrilebiliyor. Bu yüzden `repost` işi (kilit alındıktan
+sonra, `scripts/repost.py` içindeki `ensure_fresh_token`) anahtarı **3 günde
+bir** kendiliğinden yeniliyor; sistem günde birkaç kez çalıştığı için anahtar
+pratikte hiç dolmuyor. `gate` işi Instagram'a gitmez, yenileme yapmaz.
+
+- **Nerede tutuluyor:** GitHub sırları yazılamadığı için yenilenen anahtar
+  Supabase Storage'da **özel** (`public: false`) `insta-repost-private`
+  kovasında, `token/ig_token.json` dosyasında saklanır (kova yoksa betik
+  service role ile özel olarak oluşturur). Kova herkese açık görünürse
+  anahtar oraya **yazılmaz** ve yenileme yapılmaz (uyarı basılır). Video
+  kovası (`insta-repost`) herkese açıktır; anahtar oraya asla yazılmaz.
+- **Hangi anahtar kullanılır:** dosyadaki kayıt, kaydedildiği andaki GitHub
+  sırrının parmak iziyle (sha256 ilk 16 hane) birlikte durur. Parmak izi
+  şimdiki sırla aynıysa saklanan (yenilenmiş) anahtar kullanılır; farklıysa
+  (sırra yeni anahtar girdin) sırdaki anahtar devreye girer ve kayıt sıfırlanır.
+- **Yenileme başarısız olursa** çalıştırma düşmez, eldeki anahtarla devam
+  edilir. Anahtarın bitmesine 10 günden az kalmışsa Actions çıktısında
+  `::warning::Instagram anahtarı X gün içinde dolacak, yenilenemedi` görünür.
+- **Loglar:** repo herkese açıksa çalıştırma kayıtları da herkese açıktır;
+  bu yüzden diskten/API'den gelen her anahtar `::add-mask::` ile maskelenir ve
+  log/hata metinlerindeki `access_token=...` değerleri `***` yapılır.
+- **Sırrı ne zaman elle güncellemelisin:** yalnızca anahtar gerçekten ölürse
+  (sistem 60 gün hiç çalışmazsa ya da anahtar iptal edilirse). Yeni anahtarı
+  `IG_ACCESS_TOKEN` sırrına gir; ilk çalıştırmada otomatik devralınır.
+- Geliştirme testleri: `pip install -r requirements-dev.txt && python -m pytest -q tests/`
+  (gerçek ağ çağrısı yok).
+
 ## Ayarlanabilir şeyler
 
 - `MAX_REPOSTS_PER_VIDEO`: aynı videonun en fazla kaç kez remix'lenip
@@ -103,8 +133,9 @@ modunda çalışmaz — deneme modu yalnızca elle tetiklemede kullanılır.
 
 - Instagram günlük paylaşım sayısına limit koyuyor (hesaba göre
   genelde 25-50 arası) — günde 1 paylaşımla bu asla sorun olmaz.
-- Uzun ömürlü token'lar ~60 günde bir sona eriyor; workflow o noktada
-  401 hatasıyla başarısız olur, token'ı yenilemen gerekir.
+- Uzun ömürlü token'lar ~60 günde sona eriyor; ama sistem token'ı kendisi
+  yeniliyor (aşağıya bak). Yalnızca sistem 60 gün hiç çalışmazsa token
+  ölür ve sırrı elle yenilemen gerekir.
 - Aynı içeriği ufak değişikliklerle geri paylaşmak Instagram'ın "recycled
   content" tespiti nedeniyle bazı videolarda daha düşük dağıtım
   görebilir — bu senin zaten manuel yaptığın ve işe yaradığını söylediğin

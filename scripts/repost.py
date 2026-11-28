@@ -9,6 +9,7 @@ media_url kullanılır; API bazı (özellikle çok yüksek performanslı) videol
 için bu linki hiç vermiyor, o durumda videonun herkese açık sayfasından
 (permalink) dosya linkini bulan bir yedek yönteme düşülür.
 """
+import hashlib
 import json
 import math
 import os
@@ -18,7 +19,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional
 from zoneinfo import ZoneInfo
@@ -31,11 +32,23 @@ GRAPH_API_VERSION = "v21.0"
 GRAPH_BASE = f"https://graph.instagram.com/{GRAPH_API_VERSION}"
 
 IG_USER_ID = os.environ["IG_BUSINESS_ACCOUNT_ID"]
-IG_ACCESS_TOKEN = os.environ["IG_ACCESS_TOKEN"]
+# GitHub sırrındaki anahtar. Tüm Graph API çağrıları bunu DOĞRUDAN değil,
+# get_access_token() üzerinden kullanır: oradan dönen değer, ensure_fresh_token()
+# çalıştıktan sonra Supabase'teki (özel kovada) yenilenmiş anahtar olabilir.
+IG_SECRET_TOKEN = os.environ["IG_ACCESS_TOKEN"]
+_active_token: Optional[str] = None
 
 SUPABASE_URL = os.environ["SUPABASE_URL"].rstrip("/")
 SUPABASE_SERVICE_KEY = os.environ["SUPABASE_SERVICE_ROLE_KEY"]
 SUPABASE_BUCKET = os.environ.get("SUPABASE_BUCKET", "insta-repost")
+# Yenilenen Instagram anahtarı ASLA yukarıdaki kovaya yazılmaz (o kova herkese
+# açık: videolar public URL ile sunuluyor). Ayrı, ÖZEL (public: false) kova.
+SUPABASE_PRIVATE_BUCKET = os.environ.get("SUPABASE_PRIVATE_BUCKET", "insta-repost-private")
+TOKEN_PATH = "token/ig_token.json"
+TOKEN_REFRESH_AFTER = timedelta(days=3)
+TOKEN_WARN_BEFORE = timedelta(days=10)
+TOKEN_DEFAULT_LIFETIME_SECONDS = 60 * 24 * 3600
+IG_REFRESH_URL = "https://graph.instagram.com/refresh_access_token"
 
 STATE_PATH = "state/processed.json"
 LOCK_PATH = "state/lock.json"
@@ -55,16 +68,50 @@ TRIAL_REEL = os.environ.get("TRIAL_REEL", "false").strip().lower() in ("1", "tru
 DAILY_PUBLISH_LIMIT = int(os.environ.get("DAILY_PUBLISH_LIMIT", "6"))
 
 
+_known_secrets: set = set()
+_TOKEN_QUERY_RE = re.compile(r"(access_token=)[^&\s\"'<>]+")
+_TOKEN_JSON_RE = re.compile(r'("access_token"\s*:\s*")[^"]+')
+
+
+def redact_secrets(text: str) -> str:
+    """Log/hata metinlerinde anahtar değerlerini ***'a çevirir: URL'deki
+    `access_token=...`, JSON'daki `"access_token": "..."` ve mask() ile
+    kaydedilmiş tüm anahtarların kendisi. (Repo herkese açık; GitHub yalnız
+    sırrın kendi değerini maskeliyor, yenilenmiş anahtarı değil.)"""
+    text = _TOKEN_QUERY_RE.sub(r"\1***", str(text))
+    text = _TOKEN_JSON_RE.sub(r"\1***", text)
+    for secret in _known_secrets:
+        text = text.replace(secret, "***")
+    return text
+
+
+def mask(token: str) -> None:
+    """Anahtarı GitHub Actions loglarında maskeler (::add-mask::) ve kendi
+    süzgecimize kaydeder. Anahtar kullanılmadan ÖNCE çağrılır."""
+    if token:
+        _known_secrets.add(token)
+        print(f"::add-mask::{token}", flush=True)
+
+
+def get_access_token() -> str:
+    """Tüm Graph API çağrılarının kullandığı TEK anahtar kaynağı."""
+    return _active_token if _active_token else IG_SECRET_TOKEN
+
+
 def log(msg: str) -> None:
-    print(f"[repost] {msg}", flush=True)
+    print(f"[repost] {redact_secrets(msg)}", flush=True)
 
 
 def raise_for_status_verbose(r: requests.Response) -> None:
     """r.raise_for_status() gibi ama hata gövdesini de loga yazar (Graph API/Supabase
-    hata mesajları genelde JSON body içinde, aksi halde sebep görünmüyor)."""
+    hata mesajları genelde JSON body içinde, aksi halde sebep görünmüyor).
+    Hata mesajındaki URL `access_token=...` içerebilir; süzülerek yeniden fırlatılır."""
     if not r.ok:
         log(f"HTTP {r.status_code} yanıt gövdesi: {r.text[:2000]}")
-    r.raise_for_status()
+    try:
+        r.raise_for_status()
+    except requests.HTTPError as exc:
+        raise requests.HTTPError(redact_secrets(str(exc)), response=r) from None
 
 
 # ---------- Supabase Storage yardımcıları ----------
@@ -98,6 +145,207 @@ def save_state(state: dict) -> None:
         data=json.dumps(state, ensure_ascii=False, indent=2).encode("utf-8"),
     )
     raise_for_status_verbose(r)
+
+
+# ---------- Instagram anahtarını otomatik yenileme ----------
+# Instagram Login anahtarları 60 gün geçerli ve süresiz türü yok; ama geçerli
+# (en az 24 saatlik) bir anahtar refresh_access_token ile her seferinde yeni 60
+# günlük anahtara çevrilebiliyor. Sistem günde birkaç kez çalıştığı için 3 günde
+# bir yenilemek anahtarı pratikte süresiz tutar. GitHub'ın GITHUB_TOKEN'ı depo
+# sırlarını yazamadığından yenilenen anahtar, ÖZEL bir Supabase kovasında
+# (SUPABASE_PRIVATE_BUCKET/token/ig_token.json) saklanır.
+
+_TOKEN_CHARS_RE = re.compile(r"^[A-Za-z0-9_.\-]+$")
+
+
+def _token_fingerprint(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()[:16]
+
+
+def _iso(dt: datetime) -> str:
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _parse_iso(value) -> Optional[datetime]:
+    if not value:
+        return None
+    try:
+        return datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    except (TypeError, ValueError):
+        return None
+
+
+def ensure_private_bucket() -> bool:
+    """Anahtar kovasının VAR ve ÖZEL (public: false) olduğundan emin olur.
+    Yoksa service role ile oluşturur. Kova herkese açıksa ya da doğrulanamıyorsa
+    False döner — o durumda anahtar kesinlikle oraya yazılmaz."""
+    url = f"{SUPABASE_URL}/storage/v1/bucket/{SUPABASE_PRIVATE_BUCKET}"
+
+    def _is_private() -> Optional[bool]:
+        r = requests.get(url, headers=supabase_headers(), timeout=30)
+        if r.status_code != 200:
+            return None  # yok (Supabase bazen 400 bazen 404 döner) ya da okunamadı
+        try:
+            return not bool(r.json().get("public"))
+        except Exception:  # noqa: BLE001
+            return None
+
+    status = _is_private()
+    if status is None:
+        # Yok: özel olarak oluştur. Zaten varsa (yarış) gelen hata yutulur,
+        # aşağıda tekrar doğrulanır.
+        r = requests.post(
+            f"{SUPABASE_URL}/storage/v1/bucket",
+            headers={**supabase_headers(), "Content-Type": "application/json"},
+            data=json.dumps(
+                {"id": SUPABASE_PRIVATE_BUCKET, "name": SUPABASE_PRIVATE_BUCKET, "public": False}
+            ).encode("utf-8"),
+            timeout=30,
+        )
+        if r.status_code in (200, 201):
+            return True
+        status = _is_private()
+    if status is None:
+        log(f"UYARI: özel anahtar kovası ({SUPABASE_PRIVATE_BUCKET}) oluşturulamadı/doğrulanamadı.")
+        return False
+    if status is False:
+        log(
+            f"UYARI: {SUPABASE_PRIVATE_BUCKET} kovası HERKESE AÇIK görünüyor; güvenlik için "
+            f"anahtar oraya yazılmayacak ve yenileme yapılmayacak. Kovayı özel (public: false) yapın."
+        )
+        return False
+    return True
+
+
+def _load_token_file() -> Optional[dict]:
+    url = f"{SUPABASE_URL}/storage/v1/object/{SUPABASE_PRIVATE_BUCKET}/{TOKEN_PATH}"
+    r = requests.get(url, headers=supabase_headers(), timeout=30)
+    if r.status_code != 200:
+        return None
+    try:
+        data = r.json()
+    except Exception:  # noqa: BLE001
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _save_token_file(record: dict) -> None:
+    url = f"{SUPABASE_URL}/storage/v1/object/{SUPABASE_PRIVATE_BUCKET}/{TOKEN_PATH}"
+    r = requests.put(
+        url,
+        headers={**supabase_headers(), "Content-Type": "application/json", "x-upsert": "true"},
+        data=json.dumps(record, ensure_ascii=False, indent=2).encode("utf-8"),
+        timeout=30,
+    )
+    raise_for_status_verbose(r)
+
+
+def _refresh_token(token: str) -> tuple:
+    """Instagram'ın refresh_access_token ucunu çağırır → (yeni_anahtar, expires_in_sn).
+    Hata olursa istisna fırlatır (çağıran yutar)."""
+    r = requests.get(
+        IG_REFRESH_URL,
+        params={"grant_type": "ig_refresh_token", "access_token": token},
+        timeout=30,
+    )
+    raise_for_status_verbose(r)
+    data = r.json()
+    new_token = data.get("access_token")
+    if not new_token or not _TOKEN_CHARS_RE.match(new_token):
+        raise RuntimeError("yenileme yanıtında geçerli bir anahtar yok")
+    mask(new_token)  # kaydetmeden / kullanmadan ÖNCE maskele
+    try:
+        expires_in = int(data.get("expires_in") or TOKEN_DEFAULT_LIFETIME_SECONDS)
+    except (TypeError, ValueError):
+        expires_in = TOKEN_DEFAULT_LIFETIME_SECONDS
+    return new_token, expires_in
+
+
+def ensure_fresh_token(now: Optional[datetime] = None) -> str:
+    """Kullanılacak Instagram anahtarını belirler ve gerekiyorsa yeniler.
+    Kurallar: saklanan anahtar yalnız parmak izi şu anki GitHub sırrınınkiyle
+    aynıysa kullanılır (farklıysa patron sırra yeni anahtar girmiştir → sır
+    kullanılır, dosya sıfırlanır). refreshed_at 3 günden eskiyse (ya da
+    bilinmiyorsa) yenilenir. Hiçbir hata çalıştırmayı düşürmez; eldeki anahtarla
+    devam edilir. Dönen değer get_access_token()'ın de döndüreceği anahtardır."""
+    global _active_token
+    now = now or datetime.now(timezone.utc)
+    mask(IG_SECRET_TOKEN)
+    token = IG_SECRET_TOKEN
+    _active_token = token
+    fingerprint = _token_fingerprint(IG_SECRET_TOKEN)
+
+    try:
+        private_ok = ensure_private_bucket()
+    except Exception as exc:  # noqa: BLE001
+        log(f"UYARI: özel anahtar kovası kontrol edilemedi ({exc}); GitHub sırrındaki anahtarla devam.")
+        return token
+    if not private_ok:
+        return token  # güvenli saklama yeri yok: ne oku, ne yaz, ne yenile
+
+    refreshed_at = None
+    expires_at = None
+    try:
+        stored = _load_token_file()
+    except Exception as exc:  # noqa: BLE001
+        log(f"UYARI: saklanan anahtar okunamadı ({exc}); GitHub sırrındaki anahtarla devam.")
+        return token
+
+    stored_token = stored.get("access_token") if stored else None
+    if (
+        stored
+        and stored.get("secret_fingerprint") == fingerprint
+        and isinstance(stored_token, str)
+        and _TOKEN_CHARS_RE.match(stored_token)
+    ):
+        token = stored_token
+        mask(token)  # diskten gelen anahtar kullanılmadan ÖNCE maskelenir
+        _active_token = token
+        refreshed_at = _parse_iso(stored.get("refreshed_at"))
+        expires_at = _parse_iso(stored.get("expires_at"))
+        log("Saklanan (yenilenmiş) Instagram anahtarı kullanılıyor.")
+    elif stored:
+        log("GitHub sırrındaki anahtar değişmiş (parmak izi farklı): sırdaki anahtar kullanılacak, saklanan kayıt sıfırlanıyor.")
+
+    due = refreshed_at is None or (now - refreshed_at) >= TOKEN_REFRESH_AFTER
+    if not due:
+        log(f"Anahtar taze (yenileme: {_iso(refreshed_at)}), yenileme gerekmiyor.")
+        return token
+
+    def _record(tok: str, r_at: Optional[datetime], e_at: Optional[datetime]) -> dict:
+        return {
+            "access_token": tok,
+            "refreshed_at": _iso(r_at) if r_at else None,
+            "expires_at": _iso(e_at) if e_at else None,
+            "secret_fingerprint": fingerprint,
+        }
+
+    try:
+        new_token, expires_in = _refresh_token(token)
+    except Exception as exc:  # noqa: BLE001 - yenileme hatası çalıştırmayı düşürmemeli
+        log(f"UYARI: Instagram anahtarı yenilenemedi ({exc}); eldeki anahtarla devam ediliyor.")
+        if expires_at is not None and expires_at - now < TOKEN_WARN_BEFORE:
+            days = max(0, (expires_at - now).days)
+            print(f"::warning::Instagram anahtarı {days} gün içinde dolacak, yenilenemedi", flush=True)
+        # Parmak izi farklıydı/dosya yoktuysa kaydı eldeki anahtarla (süre bilinmiyor) kur;
+        # sonraki çalıştırmada yenileme yeniden denenir.
+        if stored is None or stored.get("secret_fingerprint") != fingerprint:
+            try:
+                _save_token_file(_record(token, None, None))
+            except Exception as save_exc:  # noqa: BLE001
+                log(f"UYARI: anahtar kaydı yazılamadı ({save_exc}).")
+        return token
+
+    new_expires = now + timedelta(seconds=expires_in)
+    try:
+        _save_token_file(_record(new_token, now, new_expires))
+    except Exception as exc:  # noqa: BLE001
+        # Yazılamadıysa yeni anahtarı kaybetmemek için bu çalıştırmada yine de kullan.
+        log(f"UYARI: yenilenen anahtar saklanamadı ({exc}); bu çalıştırmada kullanılacak.")
+    token = new_token
+    _active_token = token
+    log(f"Instagram anahtarı yenilendi; yeni son kullanma: {_iso(new_expires)}.")
+    return token
 
 
 def acquire_lock(timeout_s: int = 90) -> bool:
@@ -379,7 +627,7 @@ def fetch_own_videos(limit: int = 50) -> list:
     params = {
         "fields": "id,media_type,media_product_type,media_url,caption,timestamp,permalink,like_count",
         "limit": limit,
-        "access_token": IG_ACCESS_TOKEN,
+        "access_token": get_access_token(),
     }
     items = []
     pages = 0
@@ -418,7 +666,7 @@ def fetch_view_count(media_id: str) -> int:
     izin (instagram_business_manage_insights) gerektirir. Hata olursa 0 döner
     (o video sıralamada en sona düşer, script çökmez) ama hatayı loglar."""
     url = f"{GRAPH_BASE}/{media_id}/insights"
-    r = requests.get(url, params={"metric": "views", "access_token": IG_ACCESS_TOKEN})
+    r = requests.get(url, params={"metric": "views", "access_token": get_access_token()})
     if not r.ok:
         log(f"UYARI: {media_id} için izlenme alınamadı — HTTP {r.status_code}: {r.text[:300]}")
         return 0
@@ -781,7 +1029,7 @@ def create_media_container(video_url: str, caption: str, trial: bool = False) ->
         "media_type": "REELS",
         "video_url": video_url,
         "caption": caption,
-        "access_token": IG_ACCESS_TOKEN,
+        "access_token": get_access_token(),
     }
     if trial:
         # Instagram uygulamasındaki "Deneme" özelliğinin API karşılığı:
@@ -797,7 +1045,7 @@ def wait_until_ready(creation_id: str, timeout: int = 600, interval: int = 10) -
     url = f"{GRAPH_BASE}/{creation_id}"
     waited = 0
     while waited < timeout:
-        r = requests.get(url, params={"fields": "status_code,status", "access_token": IG_ACCESS_TOKEN})
+        r = requests.get(url, params={"fields": "status_code,status", "access_token": get_access_token()})
         raise_for_status_verbose(r)
         data = r.json()
         code = data.get("status_code")
@@ -812,7 +1060,7 @@ def wait_until_ready(creation_id: str, timeout: int = 600, interval: int = 10) -
 
 def publish_media(creation_id: str) -> str:
     url = f"{GRAPH_BASE}/{IG_USER_ID}/media_publish"
-    r = requests.post(url, data={"creation_id": creation_id, "access_token": IG_ACCESS_TOKEN})
+    r = requests.post(url, data={"creation_id": creation_id, "access_token": get_access_token()})
     raise_for_status_verbose(r)
     return r.json()["id"]
 
@@ -1142,6 +1390,10 @@ def main() -> None:
         log("UYARI: başka bir çalıştırma zaten sürüyor (kilit alınamadı), bu çalıştırma atlanıyor.")
         return
     try:
+        try:
+            ensure_fresh_token()
+        except Exception as exc:  # noqa: BLE001 - yenileme asla çalıştırmayı düşürmemeli
+            log(f"UYARI: anahtar yenileme adımı hata verdi ({exc}); GitHub sırrındaki anahtarla devam.")
         _run()
     finally:
         release_lock()
