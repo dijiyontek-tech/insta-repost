@@ -60,7 +60,10 @@ env:
   # paylaşıyorduk, Instagram "otomatik davranış" uyarısı verdi.)
   DAILY_PUBLISH_LIMIT: "7"
   DRY_RUN: ${{ inputs.dry_run }}
-  MEDIA_SELECTION: ${{ inputs.media_selection || 'daily_top_plus_random' }}
+  # Dış zamanlayıcının otomatik çağrıları ("posts_per_run": "auto") eski bir
+  # media_selection değeri gönderse bile HER ZAMAN günlük kuralı kullanır;
+  # başka mod yalnız elle tetiklemede seçilebilir.
+  MEDIA_SELECTION: ${{ inputs.posts_per_run == 'auto' && 'daily_top_plus_random' || inputs.media_selection || 'daily_top_plus_random' }}
   MIN_VIEW_COUNT: "0"
   # daily_top_plus_random: bu izlenme ve üzeri "çok izlenen" sayılır.
   TOP_MIN_VIEWS: "300000"
