@@ -548,3 +548,197 @@ def test_eski_mod_none_izlenmeyi_sifir_sayar_coker_mez(env):
     state = {}
     ok, chosen = post(env, state, new_daily())
     assert ok and chosen == "T2"  # T1 (None → 0) sona düştü
+
+
+# ---------- 7. Atlanan yoklamada günün çok izleneni kaybolmaz ----------
+
+def _simulate_days(env, days, seed, skip, outage_p, state=None):
+    """Gate + repost adımlarını sahte saatle çok gün koşturur (ağ yok). Her
+    yoklama 15 dk'da bir, 0-10 dk gecikmeli; skip olasılıkla atlanır; outage_p
+    olasılıkla 3-8 yoklamalık (45-120 dk) kesinti. Gün başına paylaşımları
+    [(zaman, video_id)] olarak döner."""
+    rnd = random.Random(seed)
+    random.seed(seed + 1)
+    clock = {"t": 0.0}
+    env.mp.setattr(repost.time, "time", lambda: clock["t"])
+    env.mp.setattr(repost, "_tr_now", lambda: datetime.fromtimestamp(clock["t"], TZ))
+    env.mp.setattr(repost, "DAILY_PUBLISH_LIMIT", 7)
+    state = {} if state is None else state
+    views = {v["id"]: v["views"] for v in env.videos}
+    per_day = {}
+    d0 = datetime(2026, 12, 1, 0, 0, tzinfo=TZ)
+    down = 0
+    for d in range(days):
+        day = d0.timestamp() + d * 86400
+        for q in range(96):
+            if down > 0:
+                down -= 1
+                continue
+            r = rnd.random()
+            if r < skip:
+                continue
+            if r < skip + outage_p:
+                down = rnd.randint(3, 8)
+                continue
+            clock["t"] = max(clock["t"], day + (3 + 15 * q) * 60 + rnd.uniform(0, 600))
+            daily = repost._load_daily(state)
+            n = repost._decide_auto_batch_size(daily)
+            state["_daily"] = daily
+            if n == 0:
+                continue
+            clock["t"] += rnd.uniform(60, 180)
+            daily = repost._load_daily(state)
+            if repost._decide_auto_batch_size(daily) == 0:
+                continue
+            ok, chosen = post(env, state, daily)
+            state["_daily"] = daily
+            if ok:
+                per_day.setdefault(d, []).append((clock["t"], chosen))
+    return per_day, views
+
+
+def test_atlanan_yoklamada_her_gun_tam_bir_cok_izlenen(env):
+    """Tohumlu çok günlük simülasyon: %12 atlanan yoklama + %3 olasılıkla 45-120 dk kesintiler; hiçbir
+    günde 'çok izlenensiz' gün olmaz, hiçbir gün birden fazla da olmaz."""
+    env.mp.setattr(repost, "MEDIA_SELECTION", repost.DAILY_TOP_MODE)
+    per_day, views = _simulate_days(env, days=250, seed=17, skip=0.12, outage_p=0.03)
+    assert len(per_day) >= 240
+    bad = []
+    for d, posts in per_day.items():
+        tops = [c for _, c in posts if views[c] >= THR]
+        if len(tops) != 1:
+            bad.append((d, len(tops), len(posts)))
+    assert bad == [], f"günün çok izleneni tutmadı: {bad}"
+
+
+def test_top_son_slotta_ve_sigmayacaksa_simdi_yapilir(monkeypatch):
+    """Top son slota düşmüş ama bir sonraki paylaşım 20:40'a yetişmeyecek:
+    şimdiki paylaşım top olmalı; yetişecekse beklenmeli."""
+    monkeypatch.setattr(repost, "_tr_now", lambda: _day(19, 26))
+    monkeypatch.setattr(repost, "DAILY_PUBLISH_LIMIT", 7)
+    now = _day(19, 26).timestamp()
+    monkeypatch.setattr(repost.time, "time", lambda: now)
+    slots = [int(_day(9, 0).timestamp()) + i * 6000 for i in range(5)] + [int(_day(20, 34).timestamp())]
+    daily = {"count": 4, "target": 6, "slots": slots, "top_slot_index": 5, "top_done": False}
+    # bir sonraki en erken: now + 80 dk = 20:46 > 20:40 → sığmaz → top şimdi
+    assert repost._is_top_turn(daily) is True
+    # 15:00 + 80 dk = 16:20; sonraki slot 17:30 ≤ 18:10 (20:40 − 150 dk pay) → sığar → top slotunu bekle
+    monkeypatch.setattr(repost.time, "time", lambda: _day(15, 0).timestamp())
+    monkeypatch.setattr(repost, "_tr_now", lambda: _day(15, 0))
+    daily["slots"][5] = int(_day(17, 30).timestamp())
+    assert repost._is_top_turn(daily) is False
+
+
+# ---------- 8. Altyapı hatası ≠ videoya özgü hata ----------
+
+class _HttpResp:
+    def __init__(self, status, text="err"):
+        self.status_code, self.text = status, text
+
+
+def _http_error(status, text="err"):
+    return repost.requests.HTTPError(f"{status} Error", response=_HttpResp(status, text))
+
+
+def _used_marks(state, key):
+    return {k: e[key] for k, e in state.items() if isinstance(e, dict) and key in e}
+
+
+def test_altyapi_kesintisinde_top_sirasi_ilerlemez_basa_donmez(env):
+    """Her günün ilk yoklamalarında Supabase yüklemesi (5xx) ve bağlantı hatası
+    olur; sıra T1..T5, T1..T5 olarak ilerler, hata yüzünden T1'e erken dönmez."""
+    state, picks = {}, []
+    for day in range(10):
+        for attempt in range(4):  # 4 başarısız yoklama (tüm top adayları için aynı hata)
+            exc = _http_error(503) if attempt % 2 == 0 else repost.requests.ConnectionError("baglanti koptu")
+
+            def bad_upload(dst, name, _e=exc):
+                raise _e
+
+            env.mp.setattr(repost, "upload_video", bad_upload)
+            before = _used_marks(state, "last_top_cycle_used")
+            daily = new_daily(count=0, target=5, top_slot_index=0, top_done=False)
+            ok, chosen = post(env, state, daily)
+            assert ok is False and chosen is None
+            assert _used_marks(state, "last_top_cycle_used") == before, "altyapı hatası videoyu 'denendi' işaretledi"
+        env.mp.setattr(repost, "upload_video", lambda dst, name: "https://u.test/v.mp4")
+        daily = new_daily(count=0, target=5, top_slot_index=0, top_done=False)
+        ok, chosen = post(env, state, daily)
+        assert ok
+        picks.append(chosen)
+    assert picks == ["T1", "T2", "T3", "T4", "T5", "T1", "T2", "T3", "T4", "T5"]
+
+
+def test_tum_indirmeler_basarisizsa_isaret_yok_sonra_t1(env):
+    """Bir yoklamada tüm top adayları indirilemezse (altyapı varsayımı) hiçbiri
+    işaretlenmez; sonraki yoklama yine T1'i seçer."""
+    env.mp.setattr(repost, "fetch_video_bytes_cached", lambda v: None)
+    state = {}
+    daily = new_daily(count=0, target=5, top_slot_index=0, top_done=False)
+    ok, _ = post(env, state, daily)
+    assert ok is False
+    assert all("last_top_cycle_used" not in e for e in state.values() if isinstance(e, dict))
+    env.mp.setattr(repost, "fetch_video_bytes_cached", lambda v: b"x")
+    ok, chosen = post(env, state, daily)
+    assert ok and chosen == "T1"
+
+
+def test_tek_video_indirilemezse_sonradan_basarili_olunca_isaretlenir(env):
+    env.mp.setattr(repost, "fetch_video_bytes_cached", lambda v: None if v["id"] == "T1" else b"x")
+    state = {}
+    daily = new_daily(count=0, target=5, top_slot_index=0, top_done=False)
+    ok, chosen = post(env, state, daily)
+    assert ok and chosen == "T2"
+    assert state["T1"]["last_top_cycle_used"] == 1  # videoya özgü: bu turda atlandı
+
+
+def test_videoya_ozgu_kalici_hatalar_hemen_isaretlenir(env):
+    import subprocess
+    # (a) ffmpeg açamıyor
+    def proc(src, dst, last):
+        if "T1" in str(getattr(proc, "cur", "")):
+            raise subprocess.CalledProcessError(1, "ffmpeg")
+        return {"p": 1}
+    # sıradaki video id'sini bilmek için fetch'te kaydet
+    def fetch(v):
+        proc.cur = v["id"]
+        return b"x"
+    env.mp.setattr(repost, "fetch_video_bytes_cached", fetch)
+    env.mp.setattr(repost, "process_video", proc)
+    state = {}
+    daily = new_daily(count=0, target=5, top_slot_index=0, top_done=False)
+    ok, chosen = post(env, state, daily)
+    assert ok and chosen == "T2" and state["T1"]["last_top_cycle_used"] == 1
+    # (b) Supabase 413 "çok büyük": videoya özgü
+    def up(dst, name):
+        if name.startswith("T3-"):
+            raise _http_error(413, "Payload too large")
+        return "https://u.test/v.mp4"
+    env.mp.setattr(repost, "upload_video", up)
+    env.mp.setattr(repost, "process_video", lambda s, d, l: {"p": 1})
+    env.mp.setattr(repost, "fetch_video_bytes_cached", lambda v: b"x")
+    daily = new_daily(count=0, target=5, top_slot_index=0, top_done=False)
+    ok, chosen = post(env, state, daily)
+    assert ok and chosen == "T4" and state["T3"]["last_top_cycle_used"] == 1
+
+
+def test_altyapi_hatasi_rastgele_havuzda_da_isaretlemez(env):
+    env.mp.setattr(repost, "upload_video", lambda d, n: (_ for _ in ()).throw(_http_error(500)))
+    state = {}
+    daily = new_daily(count=1, target=5, top_slot_index=0, top_done=True)
+    ok, _ = post(env, state, daily)
+    assert ok is False
+    assert all("last_random_cycle_used" not in e for e in state.values() if isinstance(e, dict))
+
+
+# ---------- 9. Tam eşik sınırı ----------
+
+def test_tam_300000_cok_izlenen_299999_rastgele(env):
+    vids = [
+        {"id": "E", "view_count": 300_000, "caption": "x"},
+        {"id": "U", "view_count": 299_999, "caption": "x"},
+    ]
+    for want_top, want_id in ((True, "E"), (False, "U")):
+        ordered, sel = repost._select_daily_top_plus_random({}, [dict(v) for v in vids], want_top)
+        assert [v["id"] for v in ordered] == [want_id]
+        assert sel["kind"] == ("top" if want_top else "random")

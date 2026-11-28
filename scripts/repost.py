@@ -1630,16 +1630,47 @@ def _apply_changes(state: dict, changes: list) -> None:
             state[vid] = entry
 
 
+# Günün çok izleneni için güvenlik payı: bir sonraki paylaşım, son slot saatinden
+# (SLOT_RANGE sonu, 20:40) bu kadar dakika öncesinden sonraya düşüyorsa "sığmaz"
+# sayılır ve çok izlenen hemen yapılır. Gün sonuna yakın slotların az yoklama
+# şansı var (son slot ~tek yoklama) ve atlanan yoklama / 45-120 dk kesinti
+# sırasında kaybolan slotlar yüzünden top kaybolabiliyordu; pay büyütülünce
+# top gün sonuna bırakılmaz (simülasyon: bkz. rapor).
+TOP_SAFETY_MARGIN_MINUTES = 150
+
+
+def _no_more_post_fits_today(daily: dict) -> bool:
+    """Bu paylaşımdan sonra bugün başka bir paylaşım güvenle sığar mı? Sığmazsa
+    (kalan plan slotu yok, günlük tavan dolacak ya da bir sonraki paylaşım — slotu
+    ve çalışma anı aralığı dikkate alınarak — son slot saatinden güvenlik payı
+    kadar önceyi geçecek) günün çok izleneni ŞİMDİ yapılmalı. Plansız (slotsuz)
+    günde False."""
+    slots = daily.get("slots")
+    if not slots:
+        return False
+    nxt = daily.get("count", 0) + 1
+    if nxt >= len(slots) or nxt >= DAILY_PUBLISH_LIMIT:
+        return True
+    target = daily.get("target", len(slots))
+    earliest = max(slots[nxt], time.time() + _runtime_min_gap_seconds(target))
+    hi = SLOT_RANGE[1]
+    deadline = _tr_now().replace(hour=hi[0], minute=hi[1], second=0, microsecond=0).timestamp()
+    return earliest > deadline - TOP_SAFETY_MARGIN_MINUTES * 60
+
+
 def _is_top_turn(daily: dict) -> bool:
     """Şu paylaşım günün "çok izlenen" paylaşımı mı? Günde tam bir tane: plandaki
     top_slot_index'e gelince (ya da o slot kaçmışsa — ör. havuz boştu — sonraki
-    ilk fırsatta, en geç son slotta). Plansız (elle) çalıştırmada günün ilk
-    paylaşımı çok izlenendir."""
+    ilk fırsatta); ayrıca atlanan yoklamalar yüzünden bu paylaşımdan sonra bugün
+    başka paylaşım sığmayacaksa hemen (günün çok izleneni kaybolmasın). Plansız
+    (elle) çalıştırmada günün ilk paylaşımı çok izlenendir."""
     if daily.get("top_done"):
         return False
     if "top_slot_index" not in daily:
         return True
-    return daily.get("count", 0) >= daily["top_slot_index"]
+    if daily.get("count", 0) >= daily["top_slot_index"]:
+        return True
+    return _no_more_post_fits_today(daily)
 
 
 def _select_daily_top_plus_random(state: dict, videos: list, want_top: bool):
@@ -1672,6 +1703,17 @@ def _select_daily_top_plus_random(state: dict, videos: list, want_top: bool):
         sel = {"kind": "random", "cycle_key": "_random_cycle", "used_key": "last_random_cycle_used"}
     sel.update(cycle=cycle, changes=changes, is_daily_top=bool(want_top and use_top))
     return ordered, sel
+
+
+def _upload_error_is_video_specific(exc: Exception) -> bool:
+    """Supabase yükleme hatası videoya özgü mü (ör. dosya çok büyük, HTTP 413)?
+    Diğer her şey (5xx, 401/403, bağlantı/zaman aşımı) altyapı sorunudur."""
+    resp = getattr(exc, "response", None)
+    if resp is None:
+        return False
+    if getattr(resp, "status_code", None) == 413:
+        return True
+    return "payload too large" in str(getattr(resp, "text", "")).lower()
 
 
 def _post_one(state: dict, videos_all: list, posted_ids: set, daily: dict, already_posted_originals: set) -> bool:
@@ -1783,11 +1825,23 @@ def _post_one(state: dict, videos_all: list, posted_ids: set, daily: dict, alrea
             entry["last_cycle_used"] = cycle
             state[v["id"]] = entry
 
+    # Hata ayrımı (altyapı mı, videoya özgü mü?):
+    # - ffmpeg'in açamadığı video / Supabase'in "çok büyük" dediği video:
+    #   o videoya özgü KALICI hata → hemen "bu turda denendi" işaretlenir.
+    # - Video indirilemedi: belirsiz (video silinmiş de olabilir, Instagram/
+    #   kütüphane erişimi kesik de) → işaret ERTELENİR; yalnız bu yoklamada
+    #   sonradan başka bir video başarıyla işlenirse (altyapı sağlam demektir)
+    #   işaretlenir. Hepsi birden başarısızsa altyapı sorunu sayılır, işaret yok.
+    # - Supabase yükleme/ağ hatası (413 dışı): altyapı → işaret YOK, bu yoklama
+    #   sonlandırılır, bir sonraki yoklamada aynı sıradan yeniden denenir.
+    # Böylece kısa bir kesinti tur sırasını bozmaz (T01'e geri dönmez).
+    pending_marks = []
+    marked_now = False
     for v in ordered:
         data = fetch_video_bytes_cached(v)
         if not data:
             log(f"UYARI: {v['id']} indirilemedi, sıradaki video deneniyor.")
-            _mark_attempted(v)
+            pending_marks.append(v)
             continue
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -1800,26 +1854,40 @@ def _post_one(state: dict, videos_all: list, posted_ids: set, daily: dict, alrea
             except subprocess.CalledProcessError as exc:
                 log(f"UYARI: {v['id']} işlenemedi (ffmpeg hatası: {exc}), sıradaki video deneniyor.")
                 _mark_attempted(v)
+                marked_now = True
                 continue
             remote_name = f"{v['id']}-{int(time.time())}.mp4"
             try:
                 public_url = upload_video(dst, remote_name)
-            except requests.HTTPError as exc:
-                log(f"UYARI: {v['id']} Supabase'e yüklenemedi ({exc}), sıradaki video deneniyor.")
-                _mark_attempted(v)
-                continue
+            except requests.RequestException as exc:
+                if _upload_error_is_video_specific(exc):
+                    log(f"UYARI: {v['id']} Supabase'e yüklenemedi, videoya özgü hata ({exc}), sıradaki video deneniyor.")
+                    _mark_attempted(v)
+                    marked_now = True
+                    continue
+                log(f"UYARI: Supabase yükleme/ağ hatası, altyapı sorunu sayıldı ({exc}); "
+                    "video işaretlenmedi, bu yoklama sonlandırılıyor (sonraki yoklamada aynı sıradan denenecek).")
+                return False
             log(f"Video Supabase'e yüklendi: {public_url}")
         candidate = v
         break
 
     if not candidate:
         log("Uygun videolardan hiçbiri indirilip işlenemedi.")
-        if not DRY_RUN:
-            # Başarısız denemelerin "bu turda denendi" işaretini kalıcı hale
-            # getiriyoruz — yoksa bir sonraki çalıştırmada aynı indirilemeyen
-            # video yine tek aday olarak kalıp turu tıkamaya devam eder.
+        if pending_marks:
+            log(f"{len(pending_marks)} video indirilemedi ve başka video işlenemedi: altyapı sorunu sayıldı, "
+                "bu videolar turda 'denendi' işaretlenmedi.")
+        if marked_now and not DRY_RUN:
+            # Videoya özgü kalıcı hataların "bu turda denendi" işaretini kalıcı
+            # hale getiriyoruz — yoksa bir sonraki çalıştırmada aynı video yine
+            # tek aday olarak kalıp turu tıkamaya devam eder.
             save_state(state)
         return False
+
+    # Bu yoklamada sonradan bir video başarıyla işlendi → altyapı sağlam; daha
+    # önce indirilemeyenler videoya özgü sayılır ve işaretlenir.
+    for pv in pending_marks:
+        _mark_attempted(pv)
 
     log(f"Seçilen video: {candidate['id']} ({candidate.get('permalink')})")
     if sel is not None:

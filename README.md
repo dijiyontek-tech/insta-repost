@@ -26,7 +26,9 @@ yöntemlerine göre çok daha düşüktür.
 ## Günlük paylaşım kuralı
 
 Günde **5-7 video** paylaşılır, hepsi 09:00-20:40 arasına rastgele dağıtılan
-saatlerde (her gün farklı saatler, iki paylaşım arası en az ~100 dakika):
+saatlerde (her gün farklı saatler; planlanan saatler arası en az 100 dakika,
+gerçekte iki paylaşım arası en az ~80 dakika, çünkü yoklama 15 dakikada bir
+yapılıyor):
 
 - **1 tane "çok izlenen" video** — izlenmesi **300.000 ve üzeri** olan
   videolar arasından, **en çok izlenenden aza doğru** sırayla; her gün bir
@@ -38,6 +40,13 @@ saatlerde (her gün farklı saatler, iki paylaşım arası en az ~100 dakika):
 - Çok izlenen videonun günün hangi paylaşımı olacağı her gün rastgele
   belirlenir. Bir havuz boşsa (ör. hiç 300 bin üstü video yok) paylaşım
   diğer havuzdan yapılır, gün boş geçmez.
+- Yoklamalar atlanırsa bile günün çok izleneni kaybolmaz: planlanan saati
+  kaçacak gibi olursa, günün son paylaşımına bırakılmaz, bir önceki paylaşımda
+  yapılır.
+- Altyapı hatası (Supabase yükleme/ağ hatası, hepsinin birden indirilememesi)
+  çok izlenen sırasını bozmaz: o video "denendi" sayılmaz, sonraki yoklamada
+  aynı sıradan devam edilir. Yalnız o videoya özgü kalıcı hatalar (ffmpeg
+  açamıyor, dosya çok büyük, tek başına indirilemiyor) videoyu o turda atlar.
 - Günlük sert tavan 7 paylaşımdır (`DAILY_PUBLISH_LIMIT`).
 
 Ayarlar: `MEDIA_SELECTION=daily_top_plus_random` (iş akışının varsayılanı;
