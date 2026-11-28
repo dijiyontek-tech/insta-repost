@@ -38,7 +38,7 @@ def make_videos(n_top=5, n_low=12):
     """T1 en yüksek ... Tn_top; L1..Ln_low eşiğin altında."""
     vids = []
     for i in range(n_top):
-        vids.append({"id": f"T{i+1}", "views": 3_000_000 - i * 400_000, "caption": "x", "permalink": f"p/T{i+1}"})
+        vids.append({"id": f"T{i+1}", "views": 3_000_000 - i * 200_000, "caption": "x", "permalink": f"p/T{i+1}"})
     for i in range(n_low):
         vids.append({"id": f"L{i+1}", "views": 250_000 - i * 15_000, "caption": "x", "permalink": f"p/L{i+1}"})
     return vids
@@ -845,3 +845,97 @@ def test_top_kalici_olu_cok_gun_normal_paylasimlar_surer(env):
         assert n == 5, f"gün {day}: {n} paylaşım"
         assert daily["top_done"] is False
     assert state["_top_cycle"] >= 2  # tur ilerledi, T01'de takılı kalmadı
+
+
+# ---------- 11. Tam kesinti sayaç artırmaz; yoklama başına deneme sınırı ----------
+
+def _counts(state):
+    return {k: e["download_fail_count"] for k, e in state.items() if isinstance(e, dict) and "download_fail_count" in e}
+
+
+def test_tam_kesinti_yoklamasi_hicbir_sayaci_artirmaz(env):
+    """Top ve rastgele TÜM indirmeler düşüyor (altyapı kesintisi): hiçbir state
+    girdisinde download_fail_count yok, hiçbir video işaretlenmedi; art arda 5
+    kesinti yoklamasında da öyle. İndirme düzelince T1 gelir."""
+    env.mp.setattr(repost, "fetch_video_bytes_cached", lambda v: None)
+    state = {}
+    snap = copy.deepcopy(state)
+    for _ in range(5):
+        ok, _c = post(env, state, new_daily(count=0, target=5, top_slot_index=0, top_done=False))
+        assert ok is False
+        assert _counts(state) == {}
+        assert _used_marks(state, "last_top_cycle_used") == {} and _used_marks(state, "last_random_cycle_used") == {}
+    assert env.saves == []  # değişiklik olmadığı için kayıt da yok
+    env.mp.setattr(repost, "fetch_video_bytes_cached", lambda v: b"x")
+    ok, chosen = post(env, state, new_daily(count=0, target=5, top_slot_index=0, top_done=False))
+    assert ok and chosen == "T1"
+
+
+def test_kesinti_sonra_basari_ertelenen_sayaclari_yazar(env):
+    """Yoklamada önce top adayları düşer, sonra yedek rastgele video inerse (altyapı
+    sağlam) ertelenen top sayaçları yazılır."""
+    _top_dead(env)
+    state = {}
+    ok, chosen = post(env, state, new_daily(count=0, target=5, top_slot_index=0, top_done=False))
+    assert ok and chosen.startswith("L")
+    assert _counts(state) == {f"T{i}": 1 for i in range(1, 6)}
+
+
+def _count_fetches(env, dead_prefixes):
+    calls = []
+
+    def fetch(v):
+        calls.append(v["id"])
+        return None if v["id"].startswith(dead_prefixes) else b"x"
+
+    env.mp.setattr(repost, "fetch_video_bytes_cached", fetch)
+    return calls
+
+
+def test_top_kanali_en_cok_6_aday_dener_sonra_normale_duser(env, capsys):
+    env.videos = make_videos(n_top=12, n_low=12)
+    calls = _count_fetches(env, ("T",))
+    state = {}
+    daily = new_daily(count=0, target=5, top_slot_index=0, top_done=False)
+    ok, chosen = post(env, state, daily)
+    assert ok and chosen.startswith("L")
+    assert [c for c in calls if c.startswith("T")] == [f"T{i}" for i in range(1, 7)]  # en çok 6, azalan
+    out = capsys.readouterr().out
+    assert "Deneme sınırına ulaşıldı (6 aday)" in out
+    assert not any(k in state for k in ("T7", "T8", "T9", "T10", "T11", "T12"))  # denenmeyenler işaretsiz/sayaçsız
+    assert _counts(state) == {f"T{i}": 1 for i in range(1, 7)}
+    # 3 ayrı yoklama sonra T1..T6 turdan düşer; 4. yoklamada sıra T7'den devam eder (azalan)
+    for _ in range(2):
+        post(env, state, new_daily(count=0, target=5, top_slot_index=0, top_done=False))
+    assert all(state[f"T{i}"]["last_top_cycle_used"] == 1 for i in range(1, 7))
+    calls.clear()
+    env.mp.setattr(repost, "fetch_video_bytes_cached", lambda v: b"x")
+    ok, chosen = post(env, state, new_daily(count=0, target=5, top_slot_index=0, top_done=False))
+    assert ok and chosen == "T7"
+
+
+def test_normal_kanal_en_cok_12_aday_dener_ve_yoklama_paylasimsiz_biter(env, capsys):
+    env.videos = make_videos(n_top=12, n_low=40)
+    calls = _count_fetches(env, ("T", "L"))   # tam kesinti
+    state = {}
+    ok, _c = post(env, state, new_daily(count=0, target=5, top_slot_index=0, top_done=False))
+    assert ok is False and env.published == []
+    assert len([c for c in calls if c.startswith("T")]) == 6
+    assert len([c for c in calls if c.startswith("L")]) == 12
+    out = capsys.readouterr().out
+    assert out.count("Deneme sınırına ulaşıldı") == 2
+    assert _counts(state) == {}            # tam kesinti: sayaç yok
+
+
+def test_normal_kanal_tum_adaylar_olu_12de_durur_sayac_yok(env):
+    """Normal havuzun tüm adayları kalıcı ölü (top sağlam ama normal turda
+    kullanılmaz): yoklama 12 denemede durur, paylaşımsız biter, başarılı hiçbir
+    indirme olmadığı için sayaç yazılmaz."""
+    env.videos = make_videos(n_top=3, n_low=40)
+    random.seed(3)
+    calls = _count_fetches(env, ("L",))   # tüm L'ler ölü, T'ler sağlam
+    state = {}
+    daily = new_daily(count=1, target=5, top_slot_index=0, top_done=True)   # normal turu
+    ok, _c = post(env, state, daily)
+    assert ok is False
+    assert len(calls) == 12 and _counts(state) == {}   # hiç başarı yok → sayaç yok

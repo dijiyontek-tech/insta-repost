@@ -47,6 +47,10 @@ yapılıyor):
   çok izlenen sırasını bozmaz: o video "denendi" sayılmaz, sonraki yoklamada
   aynı sıradan devam edilir. Yalnız o videoya özgü kalıcı hatalar (ffmpeg
   açamıyor, dosya çok büyük, tek başına indirilemiyor) videoyu o turda atlar.
+- Bir yoklamada en çok 6 çok izlenen ve 12 rastgele aday indirilmeye çalışılır
+  (kesintide iş çok uzamasın diye); bir video, başka videoların indirilebildiği
+  3 ayrı yoklamada indirilemezse o turda atlanır. Hiçbir videonun inmediği tam
+  kesintide hiçbir sayaç artmaz.
 - Günlük sert tavan 7 paylaşımdır (`DAILY_PUBLISH_LIMIT`).
 
 Ayarlar: `MEDIA_SELECTION=daily_top_plus_random` (iş akışının varsayılanı;
