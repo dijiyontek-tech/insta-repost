@@ -123,7 +123,7 @@ def raise_for_status_verbose(r: requests.Response) -> None:
     hata mesajları genelde JSON body içinde, aksi halde sebep görünmüyor).
     Hata mesajındaki URL `access_token=...` içerebilir; süzülerek yeniden fırlatılır."""
     if not r.ok:
-        log(f"HTTP {r.status_code} yanıt gövdesi: {r.text[:2000]}")
+        log(f"HTTP {r.status_code} yanıt gövdesi: {redact_secrets(r.text)[:2000]}")
     try:
         r.raise_for_status()
     except requests.HTTPError as exc:
@@ -171,7 +171,7 @@ def save_state(state: dict) -> None:
 # sırlarını yazamadığından yenilenen anahtar, ÖZEL bir Supabase kovasında
 # (SUPABASE_PRIVATE_BUCKET/token/ig_token.json) saklanır.
 
-_TOKEN_CHARS_RE = re.compile(r"^[A-Za-z0-9_.\-]+$")
+_TOKEN_CHARS_RE = re.compile(r"[A-Za-z0-9_.\-]+")
 
 
 def _token_fingerprint(token: str) -> str:
@@ -202,7 +202,8 @@ def ensure_private_bucket() -> bool:
         if r.status_code != 200:
             return None  # yok (Supabase bazen 400 bazen 404 döner) ya da okunamadı
         try:
-            return not bool(r.json().get("public"))
+            # Yalnız `public` açıkça False ise özel say; alan yoksa/belirsizse AÇIK say.
+            return r.json().get("public") is False
         except Exception:  # noqa: BLE001
             return None
 
@@ -267,7 +268,7 @@ def _refresh_token(token: str) -> tuple:
     raise_for_status_verbose(r)
     data = r.json()
     new_token = data.get("access_token")
-    if not new_token or not _TOKEN_CHARS_RE.match(new_token):
+    if not new_token or not _TOKEN_CHARS_RE.fullmatch(new_token):
         raise RuntimeError("yenileme yanıtında geçerli bir anahtar yok")
     mask(new_token)  # kaydetmeden / kullanmadan ÖNCE maskele
     try:
@@ -318,7 +319,7 @@ def ensure_fresh_token(now: Optional[datetime] = None) -> str:
         stored
         and stored.get("secret_fingerprint") == fingerprint
         and isinstance(stored_token, str)
-        and _TOKEN_CHARS_RE.match(stored_token)
+        and _TOKEN_CHARS_RE.fullmatch(stored_token)
     ):
         token = stored_token
         mask(token)  # diskten gelen anahtar kullanılmadan ÖNCE maskelenir
@@ -541,7 +542,7 @@ def library_put(video_id: str, data: bytes) -> bool:
         timeout=300,
     )
     if not r.ok:
-        log(f"UYARI: {video_id} kütüphaneye yüklenemedi (HTTP {r.status_code}: {r.text[:200]}).")
+        log(f"UYARI: {video_id} kütüphaneye yüklenemedi (HTTP {r.status_code}: {redact_secrets(r.text)[:200]}).")
         return False
     lib[video_id] = {"id": r.json()["id"], "size": len(data)}
     return True
@@ -690,7 +691,7 @@ def fetch_view_count(media_id: str) -> int:
     url = f"{get_graph_base()}/{media_id}/insights"
     r = requests.get(url, params={"metric": "views", "access_token": get_access_token()})
     if not r.ok:
-        log(f"UYARI: {media_id} için izlenme alınamadı — HTTP {r.status_code}: {r.text[:300]}")
+        log(f"UYARI: {media_id} için izlenme alınamadı — HTTP {r.status_code}: {redact_secrets(r.text)[:300]}")
         return 0
     for metric in r.json().get("data", []):
         if metric.get("name") == "views":

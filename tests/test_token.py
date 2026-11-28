@@ -406,3 +406,60 @@ def test_igaa_graph_cagrilari_instagram_tabanini_kullanir(net, monkeypatch):
     repost.fetch_own_videos()
     repost.fetch_view_count("9")
     assert urls and all(u.startswith("https://graph.instagram.com/v21.0/") for u in urls)
+
+
+# ---- güvenlik denetimi sertleştirmeleri D1-D3 ----
+
+def test_d1_sondaki_satir_sonu_kabul_edilmez(net):
+    """D1: `$` sondaki "\\n"yi kabul ediyordu; tam eşleşme gerekir."""
+    net.bucket = "private"
+    net.file = stored(token="TEST_TOKEN_STORED\n", age_days=1)
+    net.refresh_result = (None, 0)
+    assert repost.ensure_fresh_token(NOW) == SECRET  # saklanan (sonu \n) reddedilir
+
+
+def test_d1_yeni_anahtar_sonunda_satir_sonu_reddedilir(net):
+    net.bucket = "private"
+    net.refresh_result = ("TEST_TOKEN_NEW\n", 5184000)
+    tok = repost.ensure_fresh_token(NOW)  # yenileme geçersiz yanıt -> sırla devam
+    assert tok == SECRET
+    assert "TEST_TOKEN_NEW" not in json.dumps(net.file)
+
+
+@pytest.mark.parametrize("body", [{}, {"id": PRIV}, {"public": None}, {"public": "false"}, {"public": 0}, {"public": True}])
+def test_d2_public_alani_belirsizse_kova_acik_sayilir(net, monkeypatch, body):
+    net.bucket = "private"
+    net.file = stored(age_days=9)
+    orig = net.get
+    monkeypatch.setattr(
+        repost.requests, "get",
+        lambda url, **kw: Resp(200, body) if url == BUCKET_URL else orig(url, **kw),
+    )
+    tok = repost.ensure_fresh_token(NOW)
+    assert tok == SECRET
+    assert net.writes == [] and net.refresh_calls() == []
+
+
+def test_d2_yalniz_public_false_ozel_sayilir(net, monkeypatch):
+    net.bucket = "private"  # FakeNet {"public": False} döner
+    assert repost.ensure_private_bucket() is True
+
+
+def test_d3_govde_once_suzulur_sonra_kesilir(net, capsys):
+    """D3: bilinen anahtar 2000. karakterde ikiye bölünse bile ön eki sızmamalı
+    (önce kesip sonra süzmek "TEST_TOKE" gibi bir parçayı açıkta bırakıyordu)."""
+    repost.mask("TEST_TOKEN_LONGSECRET")
+    r = Resp(400, text="x" * 1990 + "TEST_TOKEN_LONGSECRET")
+    with pytest.raises(repost.requests.HTTPError):
+        repost.raise_for_status_verbose(r)
+    out = capsys.readouterr().out.replace("::add-mask::TEST_TOKEN_LONGSECRET", "")
+    assert "TEST_TOKE" not in out
+    assert "x" * 1990 in out  # gövde yine loglanıyor
+
+
+def test_d3_kisa_govde_kesilmeden_suzulur(net, capsys):
+    r = Resp(400, text='{"access_token": "SHOULDNOTSHOW"}')
+    with pytest.raises(repost.requests.HTTPError):
+        repost.raise_for_status_verbose(r)
+    out = capsys.readouterr().out
+    assert "SHOULDNOTSHOW" not in out
