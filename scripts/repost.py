@@ -26,7 +26,7 @@ from zoneinfo import ZoneInfo
 
 import requests
 
-GRAPH_API_VERSION = "v21.0"
+GRAPH_API_VERSION = "v27.0"
 # "Instagram API with Instagram Login" akışıyla üretilen token'lar
 # graph.facebook.com değil, graph.instagram.com üzerinden çalışıyor.
 GRAPH_BASE = f"https://graph.instagram.com/{GRAPH_API_VERSION}"

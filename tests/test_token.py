@@ -6,6 +6,7 @@ değerleri uydurma ("TEST_TOKEN_*")."""
 import hashlib
 import importlib.util
 import json
+import re
 import os
 import sys
 from datetime import datetime, timedelta, timezone
@@ -271,7 +272,7 @@ def test_supabase_hatasi_sirla_devam(net, monkeypatch):
 def test_redact_url_ve_json_ve_bilinen_anahtar(net):
     repost.mask("TEST_TOKEN_NEW")
     text = (
-        "400 for url: https://graph.instagram.com/v21.0/1/media?fields=id&access_token=ABC123xyz&limit=5 "
+        "400 for url: https://graph.instagram.com/v27.0/1/media?fields=id&access_token=ABC123xyz&limit=5 "
         '{"access_token": "JSONTOKEN"} dÜz TEST_TOKEN_NEW'
     )
     out = repost.redact_secrets(text)
@@ -346,13 +347,24 @@ def test_main_yenileme_hatasi_isi_dusurmez(net, monkeypatch):
     assert order == ["lock", "refresh", "run", "release"]
 
 
+# ---- Graph API sürümü: tek sabit, eski (süresi dolacak) sürüme dönüş yok ----
+
+def test_graph_surumu_tek_sabitten_ve_eski_degil():
+    m = re.fullmatch(r"v(\d+)\.0", repost.GRAPH_API_VERSION)
+    assert m, repost.GRAPH_API_VERSION
+    # Eski sürümler Meta tarafından kaldırılıyor (21.01.2027, 20.05.2027 ...). En az v23.0 (üretimde v27.0).
+    assert int(m.group(1)) >= 23
+    assert repost.GRAPH_BASE.endswith("/" + repost.GRAPH_API_VERSION)
+    assert repost.GRAPH_BASE_FACEBOOK.endswith("/" + repost.GRAPH_API_VERSION)
+
+
 # ---- anahtar türüne göre taban adres ve yenileme (EAA = süresiz sistem kullanıcısı) ----
 
 def test_eaa_anahtar_facebook_tabani_ve_yenileme_yok(net, monkeypatch):
     monkeypatch.setattr(repost, "IG_SECRET_TOKEN", "EAATEST_SYSTEM_USER")
     tok = repost.ensure_fresh_token(NOW)
     assert tok == "EAATEST_SYSTEM_USER" == repost.get_access_token()
-    assert repost.get_graph_base() == "https://graph.facebook.com/v21.0"
+    assert repost.get_graph_base() == f"https://graph.facebook.com/{repost.GRAPH_API_VERSION}"
     # ne yenileme, ne özel kova, ne Supabase: hiç ağ çağrısı yok, hiçbir şey yazılmadı
     assert net.calls == [] and net.writes == []
 
@@ -386,7 +398,7 @@ def test_eaa_tum_graph_cagrilari_facebook_tabanini_kullanir(net, monkeypatch):
     repost.wait_until_ready("1")
     repost.publish_media("1")
     assert len(urls) == 5
-    assert all(u.startswith("https://graph.facebook.com/v21.0/") for u in urls), urls
+    assert all(u.startswith(f"https://graph.facebook.com/{repost.GRAPH_API_VERSION}/") for u in urls), urls
 
 
 def test_igaa_anahtar_instagram_tabani_ve_mevcut_yenileme(net, monkeypatch):
@@ -395,7 +407,7 @@ def test_igaa_anahtar_instagram_tabani_ve_mevcut_yenileme(net, monkeypatch):
     tok = repost.ensure_fresh_token(NOW)
     assert len(net.refresh_calls()) == 1
     assert tok == "TEST_TOKEN_NEW"  # yenilenmiş anahtar da IG tabanında kalır
-    assert repost.get_graph_base() == "https://graph.instagram.com/v21.0"
+    assert repost.get_graph_base() == f"https://graph.instagram.com/{repost.GRAPH_API_VERSION}"
     assert net.file["secret_fingerprint"] == hashlib.sha256(b"IGAATEST_LOGIN").hexdigest()[:16]
 
 
@@ -405,7 +417,7 @@ def test_igaa_graph_cagrilari_instagram_tabanini_kullanir(net, monkeypatch):
     monkeypatch.setattr(repost.requests, "get", lambda url, **kw: urls.append(url) or Resp(200, {"data": []}))
     repost.fetch_own_videos()
     repost.fetch_view_count("9")
-    assert urls and all(u.startswith("https://graph.instagram.com/v21.0/") for u in urls)
+    assert urls and all(u.startswith(f"https://graph.instagram.com/{repost.GRAPH_API_VERSION}/") for u in urls)
 
 
 # ---- güvenlik denetimi sertleştirmeleri D1-D3 ----
