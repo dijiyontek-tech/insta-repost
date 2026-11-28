@@ -25,6 +25,7 @@ repost = importlib.util.module_from_spec(_SPEC)
 sys.modules["repost_gunluk_under_test"] = repost
 _SPEC.loader.exec_module(repost)
 
+_REAL_GET_VIEW_COUNTS = repost.get_view_counts
 TZ = ZoneInfo("Europe/Istanbul")
 THR = 300_000
 
@@ -471,3 +472,79 @@ def test_reset_cycle_yeni_anahtarlari_da_siler(env, monkeypatch):
     repost._run()
     assert saved and not any(k in saved[0] for k in ("_cycle", "_top_cycle", "_random_cycle"))
     assert saved[0]["T1"] == {"repost_count": 1}
+
+
+# ---------- 6. İzlenme okunamazsa (None) ----------
+
+class _R:
+    def __init__(self, status=200, body=None):
+        self.status_code, self._b, self.text = status, body, "err"
+        self.ok = status < 400
+
+    def json(self):
+        return self._b
+
+
+def test_fetch_view_count_hata_none_gercek_sifir_sifir(monkeypatch):
+    monkeypatch.setattr(repost, "get_access_token", lambda: "TEST_TOKEN_SECRET")
+    ok0 = {"data": [{"name": "views", "values": [{"value": 0}]}]}
+    ok5 = {"data": [{"name": "views", "values": [{"value": 5}]}]}
+    cases = [(_R(500), None), (_R(200, {"data": []}), None), (_R(200, ok0), 0), (_R(200, ok5), 5)]
+    for resp, want in cases:
+        monkeypatch.setattr(repost.requests, "get", lambda *a, _r=resp, **k: _r)
+        assert repost.fetch_view_count("X1") == want
+
+    def boom(*a, **k):
+        raise repost.requests.ConnectionError("TEST_TOKEN_SECRET baglanti koptu")
+
+    monkeypatch.setattr(repost.requests, "get", boom)
+    assert repost.fetch_view_count("X1") is None
+
+
+def test_get_view_counts_none_onbellege_yazilmaz(monkeypatch):
+    vals = {"A": None, "B": 0, "C": 900_000}
+    monkeypatch.setattr(repost, "fetch_view_count", lambda vid: vals[vid])
+    state = {}
+    counts = repost.get_view_counts(state, [{"id": k} for k in vals])
+    assert counts == vals
+    assert "A" not in state["_view_counts"]
+    assert state["_view_counts"]["B"]["views"] == 0 and state["_view_counts"]["C"]["views"] == 900_000
+
+
+def test_okunamayan_video_hicbir_havuza_girmez(env, capsys):
+    """T1 (en çok izlenen) okunamıyor: çok izlenen turunda T1 yok (T2 gelir),
+    rastgele havuzda da hiç yok (tüm tur boyunca); önbelleğe yazılmaz; log basılır."""
+    env.mp.setattr(repost, "get_view_counts", _REAL_GET_VIEW_COUNTS)
+    views = {v["id"]: v["views"] for v in env.videos}
+    views["T1"] = None
+    env.mp.setattr(repost, "fetch_view_count", lambda vid: views[vid])
+    state = {}
+    daily = new_daily(count=0, target=5, top_slot_index=0, top_done=False)
+    ok, chosen = post(env, state, daily)
+    assert ok and chosen == "T2"
+    assert "izlenmesi okunamadı, bu çalıştırmada atlandı: 1 video" in capsys.readouterr().out
+    assert "T1" not in state["_view_counts"]
+    random.seed(8)
+    seen = set()
+    for _ in range(12):
+        d = new_daily(count=1, target=5, top_slot_index=0, top_done=True)
+        ok, chosen = post(env, state, d)
+        seen.add(chosen)
+    assert "T1" not in seen and all(c.startswith("L") for c in seen)
+
+
+def test_tum_izlenmeler_okunamazsa_paylasim_yapilmaz(env):
+    env.mp.setattr(repost, "get_view_counts", _REAL_GET_VIEW_COUNTS)
+    env.mp.setattr(repost, "fetch_view_count", lambda vid: None)
+    state = {}
+    daily = new_daily(count=0, target=5, top_slot_index=0, top_done=False)
+    ok, chosen = post(env, state, daily)
+    assert ok is False and env.published == [] and chosen is None
+
+
+def test_eski_mod_none_izlenmeyi_sifir_sayar_coker_mez(env):
+    env.mp.setattr(repost, "MEDIA_SELECTION", "top_viewed_cycle")
+    env.mp.setattr(repost, "get_view_counts", lambda st, vids: {v["id"]: (None if v["id"] == "T1" else v["views"]) for v in vids})
+    state = {}
+    ok, chosen = post(env, state, new_daily())
+    assert ok and chosen == "T2"  # T1 (None → 0) sona düştü

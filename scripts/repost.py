@@ -691,21 +691,31 @@ def fetch_own_videos(limit: int = 50) -> list:
     return videos
 
 
-def fetch_view_count(media_id: str) -> int:
+def fetch_view_count(media_id: str) -> Optional[int]:
     """Insights API'den gerçek izlenme sayısını (views) çeker. Bu ayrı bir
-    izin (instagram_business_manage_insights) gerektirir. Hata olursa 0 döner
-    (o video sıralamada en sona düşer, script çökmez) ama hatayı loglar."""
+    izin (instagram_business_manage_insights) gerektirir. Okunamazsa (HTTP
+    hatası, ağ hatası, yanıtta views yok) None döner ve hatayı loglar — 0 ile
+    ayrı tutulur ki gerçekten 0 izlenmiş video ile okunamayan (belki çok
+    izlenmiş) video karışmasın."""
     url = f"{get_graph_base()}/{media_id}/insights"
-    r = requests.get(url, params={"metric": "views", "access_token": get_access_token()})
+    try:
+        r = requests.get(url, params={"metric": "views", "access_token": get_access_token()})
+    except requests.RequestException as exc:
+        log(f"UYARI: {media_id} için izlenme alınamadı — ağ hatası: {redact_secrets(exc)[:300]}")
+        return None
     if not r.ok:
         log(f"UYARI: {media_id} için izlenme alınamadı — HTTP {r.status_code}: {redact_secrets(r.text)[:300]}")
-        return 0
-    for metric in r.json().get("data", []):
+        return None
+    try:
+        data = r.json().get("data", [])
+    except ValueError:
+        return None
+    for metric in data:
         if metric.get("name") == "views":
             values = metric.get("values", [])
-            if values:
-                return values[0].get("value", 0)
-    return 0
+            if values and values[0].get("value") is not None:
+                return values[0]["value"]
+    return None
 
 
 _BROWSER_HEADERS = {
@@ -1204,7 +1214,9 @@ VIEW_COUNT_CACHE_TTL = 6 * 3600  # saniye
 def get_view_counts(state: dict, videos: list) -> dict:
     """Her video için gerçek izlenme sayısını döndürür. state'te 6 saatten
     taze bir değer varsa tekrar API çağrısı yapmadan onu kullanır — 121 video
-    için her 30 dakikalık çalıştırmada 121 ekstra çağrı yapmamak için."""
+    için her 30 dakikalık çalıştırmada 121 ekstra çağrı yapmamak için.
+    Okunamayan video için değer None olur ve ÖNBELLEĞE YAZILMAZ (bir sonraki
+    çalıştırmada yeniden denenir)."""
     cache = state.setdefault("_view_counts", {})
     now = int(time.time())
     counts = {}
@@ -1215,7 +1227,8 @@ def get_view_counts(state: dict, videos: list) -> dict:
             counts[vid] = cached["views"]
         else:
             views = fetch_view_count(vid)
-            cache[vid] = {"views": views, "fetched_at": now}
+            if views is not None:
+                cache[vid] = {"views": views, "fetched_at": now}
             counts[vid] = views
     return counts
 
@@ -1691,7 +1704,7 @@ def _post_one(state: dict, videos_all: list, posted_ids: set, daily: dict, alrea
         # baştan (en yüksek izlenmeliden) devam eder.
         view_counts = get_view_counts(state, videos)
         for v in videos:
-            v["view_count"] = view_counts.get(v["id"], 0)
+            v["view_count"] = view_counts.get(v["id"]) or 0  # eski mod: okunamayan 0 sayılır
         by_views = sorted(videos, key=lambda v: v.get("view_count", 0), reverse=True)
         top15 = "\n".join(
             f"  {v.get('view_count')} — {v['id']} — {v.get('permalink')}" for v in by_views[:15]
@@ -1717,8 +1730,14 @@ def _post_one(state: dict, videos_all: list, posted_ids: set, daily: dict, alrea
             ordered = pool
     elif MEDIA_SELECTION == DAILY_TOP_MODE:
         view_counts = get_view_counts(state, videos)
+        # İzlenmesi okunamayan video ne çok izlenen turuna ne rastgele havuza
+        # alınır (çok izlenen biri "300 bin altı" sanılıp yanlış havuzdan çıkmasın).
+        unknown = [v for v in videos if view_counts.get(v["id"]) is None]
+        if unknown:
+            log(f"izlenmesi okunamadı, bu çalıştırmada atlandı: {len(unknown)} video")
+        videos = [v for v in videos if view_counts.get(v["id"]) is not None]
         for v in videos:
-            v["view_count"] = view_counts.get(v["id"], 0) or 0
+            v["view_count"] = view_counts[v["id"]]
         ordered, sel = _select_daily_top_plus_random(state, videos, _is_top_turn(daily))
         if not DRY_RUN:  # DENEME MODUNDA state'e hiçbir şey yazılmaz
             _apply_changes(state, sel["changes"])
