@@ -30,6 +30,10 @@ GRAPH_API_VERSION = "v21.0"
 # "Instagram API with Instagram Login" akışıyla üretilen token'lar
 # graph.facebook.com değil, graph.instagram.com üzerinden çalışıyor.
 GRAPH_BASE = f"https://graph.instagram.com/{GRAPH_API_VERSION}"
+# "Unified Login" ile üretilen sistem kullanıcısı anahtarları (SUAT, süresiz) "EAA"
+# ile başlar ve graph.facebook.com üzerinde çalışır.
+GRAPH_BASE_FACEBOOK = f"https://graph.facebook.com/{GRAPH_API_VERSION}"
+SYSTEM_USER_TOKEN_PREFIX = "EAA"
 
 IG_USER_ID = os.environ["IG_BUSINESS_ACCOUNT_ID"]
 # GitHub sırrındaki anahtar. Tüm Graph API çağrıları bunu DOĞRUDAN değil,
@@ -96,6 +100,18 @@ def mask(token: str) -> None:
 def get_access_token() -> str:
     """Tüm Graph API çağrılarının kullandığı TEK anahtar kaynağı."""
     return _active_token if _active_token else IG_SECRET_TOKEN
+
+
+def is_system_user_token(token: str) -> bool:
+    return str(token).startswith(SYSTEM_USER_TOKEN_PREFIX)
+
+
+def get_graph_base() -> str:
+    """Kullanılan anahtarın önekine göre Graph taban adresi: `EAA...` (sistem
+    kullanıcısı) → graph.facebook.com; diğerleri (IGAA... Instagram Login)
+    → graph.instagram.com. Anahtar yenilendikten sonra da doğru kalır, çünkü
+    her çağrıda aktif anahtara bakılır."""
+    return GRAPH_BASE_FACEBOOK if is_system_user_token(get_access_token()) else GRAPH_BASE
 
 
 def log(msg: str) -> None:
@@ -274,6 +290,12 @@ def ensure_fresh_token(now: Optional[datetime] = None) -> str:
     token = IG_SECRET_TOKEN
     _active_token = token
     fingerprint = _token_fingerprint(IG_SECRET_TOKEN)
+
+    if is_system_user_token(IG_SECRET_TOKEN):
+        # Süresiz sistem kullanıcısı anahtarı: yenileme ucu yalnız Instagram Login
+        # anahtarları içindir; saklanacak/yenilenecek bir şey yok, sır doğrudan kullanılır.
+        log("Süresiz sistem kullanıcısı anahtarı, yenileme gerekmiyor (graph.facebook.com kullanılacak).")
+        return token
 
     try:
         private_ok = ensure_private_bucket()
@@ -623,7 +645,7 @@ def cleanup_old_videos(max_age_hours: int = 24) -> None:
 
 def fetch_own_videos(limit: int = 50) -> list:
     """Kendi hesabındaki video/Reels medyalarını çeker (sayfalayarak)."""
-    url = f"{GRAPH_BASE}/{IG_USER_ID}/media"
+    url = f"{get_graph_base()}/{IG_USER_ID}/media"
     params = {
         "fields": "id,media_type,media_product_type,media_url,caption,timestamp,permalink,like_count",
         "limit": limit,
@@ -665,7 +687,7 @@ def fetch_view_count(media_id: str) -> int:
     """Insights API'den gerçek izlenme sayısını (views) çeker. Bu ayrı bir
     izin (instagram_business_manage_insights) gerektirir. Hata olursa 0 döner
     (o video sıralamada en sona düşer, script çökmez) ama hatayı loglar."""
-    url = f"{GRAPH_BASE}/{media_id}/insights"
+    url = f"{get_graph_base()}/{media_id}/insights"
     r = requests.get(url, params={"metric": "views", "access_token": get_access_token()})
     if not r.ok:
         log(f"UYARI: {media_id} için izlenme alınamadı — HTTP {r.status_code}: {r.text[:300]}")
@@ -1024,7 +1046,7 @@ def fetch_video_bytes_best(candidate: dict) -> Optional[bytes]:
 
 
 def create_media_container(video_url: str, caption: str, trial: bool = False) -> str:
-    url = f"{GRAPH_BASE}/{IG_USER_ID}/media"
+    url = f"{get_graph_base()}/{IG_USER_ID}/media"
     data = {
         "media_type": "REELS",
         "video_url": video_url,
@@ -1042,7 +1064,7 @@ def create_media_container(video_url: str, caption: str, trial: bool = False) ->
 
 
 def wait_until_ready(creation_id: str, timeout: int = 600, interval: int = 10) -> None:
-    url = f"{GRAPH_BASE}/{creation_id}"
+    url = f"{get_graph_base()}/{creation_id}"
     waited = 0
     while waited < timeout:
         r = requests.get(url, params={"fields": "status_code,status", "access_token": get_access_token()})
@@ -1059,7 +1081,7 @@ def wait_until_ready(creation_id: str, timeout: int = 600, interval: int = 10) -
 
 
 def publish_media(creation_id: str) -> str:
-    url = f"{GRAPH_BASE}/{IG_USER_ID}/media_publish"
+    url = f"{get_graph_base()}/{IG_USER_ID}/media_publish"
     r = requests.post(url, data={"creation_id": creation_id, "access_token": get_access_token()})
     raise_for_status_verbose(r)
     return r.json()["id"]

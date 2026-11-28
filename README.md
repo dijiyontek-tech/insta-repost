@@ -91,7 +91,20 @@ Instagram'a paylaşılır.
 Zamanlanmış (cron) çalıştırmalar her zaman gerçek paylaşım yapar, deneme
 modunda çalışmaz — deneme modu yalnızca elle tetiklemede kullanılır.
 
-## Erişim anahtarı otomatik yenileme
+## Erişim anahtarı: iki yol
+
+Betik anahtarın önekine bakıp doğru Graph adresini kendisi seçer:
+
+| Anahtar türü | Önek | Adres | Süre |
+|---|---|---|---|
+| **Sistem kullanıcısı anahtarı (SUAT) — önerilen** ("Unified Login", Expiration: Never) | `EAA...` | `graph.facebook.com` | Süresiz; yenileme gerekmez, sır doğrudan kullanılır (özel kovaya da yazılmaz). Logda "süresiz sistem kullanıcısı anahtarı, yenileme gerekmiyor" görünür. |
+| Instagram Login anahtarı (eski yol) | `IGAA...` | `graph.instagram.com` | 60 gün; aşağıdaki otomatik yenileme devreye girer. |
+
+Önerilen yol: Meta panelinde sistem kullanıcısı anahtarını (Expiration: Never)
+üretip `IG_ACCESS_TOKEN` sırrına girmek. Aşağıdaki bölüm yalnız `IGAA...`
+anahtarları için geçerlidir.
+
+## Erişim anahtarı otomatik yenileme (yalnız `IGAA...` anahtarları)
 
 Instagram Login anahtarları 60 gün geçerli ve süresiz türü yok; ama geçerli
 (en az 24 saatlik) bir anahtar `refresh_access_token` ile her seferinde yeni

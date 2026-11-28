@@ -344,3 +344,65 @@ def test_main_yenileme_hatasi_isi_dusurmez(net, monkeypatch):
     monkeypatch.setattr(repost, "ensure_fresh_token", bad)
     repost.main()
     assert order == ["lock", "refresh", "run", "release"]
+
+
+# ---- anahtar türüne göre taban adres ve yenileme (EAA = süresiz sistem kullanıcısı) ----
+
+def test_eaa_anahtar_facebook_tabani_ve_yenileme_yok(net, monkeypatch):
+    monkeypatch.setattr(repost, "IG_SECRET_TOKEN", "EAATEST_SYSTEM_USER")
+    tok = repost.ensure_fresh_token(NOW)
+    assert tok == "EAATEST_SYSTEM_USER" == repost.get_access_token()
+    assert repost.get_graph_base() == "https://graph.facebook.com/v21.0"
+    # ne yenileme, ne özel kova, ne Supabase: hiç ağ çağrısı yok, hiçbir şey yazılmadı
+    assert net.calls == [] and net.writes == []
+
+
+def test_eaa_log_mesaji_ve_mask(net, capsys, monkeypatch):
+    monkeypatch.setattr(repost, "IG_SECRET_TOKEN", "EAATEST_SYSTEM_USER")
+    repost.ensure_fresh_token(NOW)
+    out = capsys.readouterr().out
+    assert "süresiz sistem kullanıcısı anahtarı, yenileme gerekmiyor" in out.lower()
+    assert "::add-mask::EAATEST_SYSTEM_USER" in out
+
+
+def test_eaa_tum_graph_cagrilari_facebook_tabanini_kullanir(net, monkeypatch):
+    monkeypatch.setattr(repost, "IG_SECRET_TOKEN", "EAATEST_SYSTEM_USER")
+    repost.ensure_fresh_token(NOW)
+    urls = []
+
+    def get(url, params=None, **kw):
+        urls.append(url)
+        return Resp(200, {"data": [], "status_code": "FINISHED"})
+
+    def post(url, data=None, **kw):
+        urls.append(url)
+        return Resp(200, {"id": "1"})
+
+    monkeypatch.setattr(repost.requests, "get", get)
+    monkeypatch.setattr(repost.requests, "post", post)
+    repost.fetch_own_videos()
+    repost.fetch_view_count("9")
+    repost.create_media_container("http://v", "c", trial=True)
+    repost.wait_until_ready("1")
+    repost.publish_media("1")
+    assert len(urls) == 5
+    assert all(u.startswith("https://graph.facebook.com/v21.0/") for u in urls), urls
+
+
+def test_igaa_anahtar_instagram_tabani_ve_mevcut_yenileme(net, monkeypatch):
+    monkeypatch.setattr(repost, "IG_SECRET_TOKEN", "IGAATEST_LOGIN")
+    net.bucket = "private"
+    tok = repost.ensure_fresh_token(NOW)
+    assert len(net.refresh_calls()) == 1
+    assert tok == "TEST_TOKEN_NEW"  # yenilenmiş anahtar da IG tabanında kalır
+    assert repost.get_graph_base() == "https://graph.instagram.com/v21.0"
+    assert net.file["secret_fingerprint"] == hashlib.sha256(b"IGAATEST_LOGIN").hexdigest()[:16]
+
+
+def test_igaa_graph_cagrilari_instagram_tabanini_kullanir(net, monkeypatch):
+    monkeypatch.setattr(repost, "_active_token", "IGAATEST_LOGIN")
+    urls = []
+    monkeypatch.setattr(repost.requests, "get", lambda url, **kw: urls.append(url) or Resp(200, {"data": []}))
+    repost.fetch_own_videos()
+    repost.fetch_view_count("9")
+    assert urls and all(u.startswith("https://graph.instagram.com/v21.0/") for u in urls)
