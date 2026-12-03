@@ -264,7 +264,7 @@ def test_tavan_kodda_ve_is_akisinda_7():
     assert repost.DAILY_PUBLISH_LIMIT == 7
     wf = (_ROOT / ".github" / "workflows" / "repost.yml").read_text(encoding="utf-8")
     assert 'DAILY_PUBLISH_LIMIT: "7"' in wf
-    assert "MEDIA_SELECTION: ${{ inputs.media_selection || 'daily_top_plus_random' }}" in wf
+    assert "MEDIA_SELECTION: ${{ inputs.posts_per_run == 'auto' && 'daily_top_plus_random' || inputs.media_selection || 'daily_top_plus_random' }}" in wf
     assert "default: daily_top_plus_random" in wf
     for old in ("top_viewed_cycle", "random", "most_liked"):
         assert f"- {old}" in wf  # eski modlar seçilebilir kalır

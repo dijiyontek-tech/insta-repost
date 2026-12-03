@@ -391,6 +391,8 @@ def acquire_lock(timeout_s: int = 90) -> bool:
     url = f"{SUPABASE_URL}/storage/v1/object/{SUPABASE_BUCKET}/{LOCK_PATH}"
     token = f"{os.getpid()}-{random.randint(0, 1_000_000)}"
     deadline = time.time() + timeout_s
+    _lock_diag_logged = False
+    _lock_del_logged = False
     while True:
         now = time.time()
         post = requests.post(
@@ -405,6 +407,13 @@ def acquire_lock(timeout_s: int = 90) -> bool:
                 return True
         else:
             r = requests.get(url, headers=supabase_headers())
+            if not _lock_diag_logged:
+                # Teşhis: kilit neden alınamıyor? (bir kez loglanır)
+                log(
+                    f"Kilit teşhis: oluşturma HTTP {post.status_code}: {redact_secrets(post.text)[:300]} | "
+                    f"okuma HTTP {r.status_code}: {redact_secrets(r.text)[:300]}"
+                )
+                _lock_diag_logged = True
             locked_at = 0
             if r.status_code == 200:
                 try:
@@ -412,7 +421,10 @@ def acquire_lock(timeout_s: int = 90) -> bool:
                 except Exception:
                     locked_at = 0
             if now - locked_at > LOCK_STALE_SECONDS:
-                requests.delete(url, headers=supabase_headers())
+                d = requests.delete(url, headers=supabase_headers())
+                if not _lock_del_logged:
+                    log(f"Kilit teşhis: bayat kilit silme HTTP {d.status_code}: {redact_secrets(d.text)[:300]}")
+                    _lock_del_logged = True
                 continue
         if time.time() >= deadline:
             return False
