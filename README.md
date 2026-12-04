@@ -178,6 +178,19 @@ pratikte hiç dolmuyor. `gate` işi Instagram'a gitmez, yenileme yapmaz.
 - `scripts/repost.py` içindeki `process_video`: renk/kontrast/saturasyon
   aralıkları, keskinlik/vinyet yoğunluğu, kırpma oranı — hepsi orada.
 
+## Kilit ve Supabase önbelleği (IR-4)
+
+Kilit (`state/lock.json`), durum (`state/processed.json`) ve anahtar dosyası
+Supabase Storage'da duruyor; Storage nesneleri CDN'den sunulduğu için yazılıp
+hemen okunan dosyalar eski içerikle okunabiliyordu (kilit "bizim değil"
+görünüp paylaşımlar duruyordu). Artık bu dosyaların tüm okumaları her istekte
+benzersiz `cacheNonce` sorgu parametresi + `Cache-Control: no-cache` ile
+yapılıyor, yazmalar `Cache-Control: no-cache, max-age=0` ile yükleniyor.
+
+Bakım: Actions → "Run workflow" → `lock_selftest` = açık. Paylaşım yapmaz,
+yalnız `state/lock-selftest.json` üzerinde önbelleksiz/önbellekli okumayı
+karşılaştırıp log'a yazar (satırlar `[lock_selftest]` ile başlar).
+
 ## Riskler / bilinmesi gerekenler
 
 - Instagram günlük paylaşım sayısına limit koyuyor (hesaba göre

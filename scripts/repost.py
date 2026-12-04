@@ -19,6 +19,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional
@@ -146,9 +147,40 @@ def supabase_headers() -> dict:
     }
 
 
+# Supabase Storage nesneleri CDN'den sunuluyor (varsayılan tarayıcı/CDN ömrü
+# ~1 saat) ve bir nesne yazılınca/silinince CDN'deki eski kopyanın geçersiz
+# kılınması "60 saniyeye kadar" sürebiliyor (Supabase Smart CDN belgesi). Kilit
+# ve durum dosyası sık sık yazılıp hemen okunduğu için BU OKUMALAR eski içerik
+# görebiliyordu (IR-4). Belgenin önerdiği yol: her isteğe benzersiz bir sorgu
+# parametresi (cacheNonce) koymak — CDN her isteği ayrı bir anahtar sayıp
+# kaynağa gider. İstek başlıkları (no-cache) ek önlem; yazmalarda da nesnenin
+# kendi Cache-Control değeri 0'lanır.
+CACHE_NONCE_PARAM = "cacheNonce"
+NO_CACHE_REQUEST_HEADERS = {"Cache-Control": "no-cache", "Pragma": "no-cache"}
+NO_CACHE_WRITE_VALUE = "no-cache, max-age=0"
+
+
+def supabase_write_headers(content_type: str = "application/json", **extra: str) -> dict:
+    """Durum/kilit/anahtar dosyalarını yazarken: nesnenin Cache-Control'ü 0 olsun."""
+    return {
+        **supabase_headers(),
+        "Content-Type": content_type,
+        "Cache-Control": NO_CACHE_WRITE_VALUE,
+        **extra,
+    }
+
+
+def supabase_get(url: str, **kw) -> "requests.Response":
+    """Durum/kilit/anahtar dosyası OKUMASI: CDN önbelleğini atlar (başlık +
+    her istekte benzersiz sorgu parametresi)."""
+    headers = {**supabase_headers(), **NO_CACHE_REQUEST_HEADERS, **kw.pop("headers", {})}
+    params = {**(kw.pop("params", None) or {}), CACHE_NONCE_PARAM: uuid.uuid4().hex}
+    return requests.get(url, headers=headers, params=params, **kw)
+
+
 def load_state() -> dict:
     url = f"{SUPABASE_URL}/storage/v1/object/{SUPABASE_BUCKET}/{STATE_PATH}"
-    r = requests.get(url, headers=supabase_headers())
+    r = supabase_get(url)
     if r.status_code == 200:
         return r.json()
     # Supabase Storage, henüz hiç yüklenmemiş bir dosya için 404 yerine
@@ -164,7 +196,7 @@ def save_state(state: dict) -> None:
     url = f"{SUPABASE_URL}/storage/v1/object/{SUPABASE_BUCKET}/{STATE_PATH}"
     r = requests.put(
         url,
-        headers={**supabase_headers(), "Content-Type": "application/json", "x-upsert": "true"},
+        headers=supabase_write_headers(**{"x-upsert": "true"}),
         data=json.dumps(state, ensure_ascii=False, indent=2).encode("utf-8"),
     )
     raise_for_status_verbose(r)
@@ -243,7 +275,7 @@ def ensure_private_bucket() -> bool:
 
 def _load_token_file() -> Optional[dict]:
     url = f"{SUPABASE_URL}/storage/v1/object/{SUPABASE_PRIVATE_BUCKET}/{TOKEN_PATH}"
-    r = requests.get(url, headers=supabase_headers(), timeout=30)
+    r = supabase_get(url, timeout=30)
     if r.status_code != 200:
         return None
     try:
@@ -257,7 +289,7 @@ def _save_token_file(record: dict) -> None:
     url = f"{SUPABASE_URL}/storage/v1/object/{SUPABASE_PRIVATE_BUCKET}/{TOKEN_PATH}"
     r = requests.put(
         url,
-        headers={**supabase_headers(), "Content-Type": "application/json", "x-upsert": "true"},
+        headers=supabase_write_headers(**{"x-upsert": "true"}),
         data=json.dumps(record, ensure_ascii=False, indent=2).encode("utf-8"),
         timeout=30,
     )
@@ -378,6 +410,57 @@ def ensure_fresh_token(now: Optional[datetime] = None) -> str:
     return token
 
 
+_held_lock_token: Optional[str] = None  # bu çalıştırmanın tuttuğu kilidin token'ı
+
+
+def _lock_url() -> str:
+    return f"{SUPABASE_URL}/storage/v1/object/{SUPABASE_BUCKET}/{LOCK_PATH}"
+
+
+def _lock_read(url: str):
+    """Kilit dosyasını ÖNBELLEKSİZ okur → (yanıt, çözülmüş sözlük ya da None)."""
+    r = supabase_get(url)
+    data = None
+    if r.status_code == 200:
+        try:
+            d = r.json()
+            data = d if isinstance(d, dict) else None
+        except Exception:  # noqa: BLE001
+            data = None
+    return r, data
+
+
+def _lock_verify_owner(url: str, token: str, attempts: int = 3) -> bool:
+    """Kilidi oluşturduktan sonra token'ın bizim olduğunu doğrular. Uyuşmazlıkta
+    hemen "değil" demez: kısa aralıkla (1 sn) birkaç kez yeniden okur."""
+    for i in range(attempts):
+        _r, data = _lock_read(url)
+        if data is not None and data.get("token") == token:
+            return True
+        if i < attempts - 1:
+            time.sleep(1)
+    return False
+
+
+def _lock_cleanup_own(url: str, token: str) -> None:
+    """acquire_lock başarısız dönerken: bu çalıştırmanın oluşturduğu (POST 2xx
+    aldığı) ama sahipliği doğrulayamadığı kilit hâlâ duruyorsa sil — yoksa
+    kimse tutmayan bir kilit 10 dk boyunca herkesi engeller. Dosyada BAŞKASININ
+    token'ı varsa dokunma."""
+    try:
+        r, data = _lock_read(url)
+    except Exception as exc:  # noqa: BLE001
+        log(f"UYARI: yetim kilit kontrolü okunamadı ({type(exc).__name__}); silme deneniyor.")
+        r, data = None, None
+    if r is not None and r.status_code in (400, 404):
+        return  # zaten yok
+    if data is not None and data.get("token") != token:
+        log("Kilit zaten başka bir çalıştırmanın; bizim yetim kilidimiz değil, silinmiyor.")
+        return
+    d = requests.delete(url, headers=supabase_headers())
+    log(f"Bu çalıştırmanın doğrulanamayan kilidi silindi (HTTP {d.status_code}).")
+
+
 def acquire_lock(timeout_s: int = 90) -> bool:
     """Aynı anda iki çalıştırmanın (ör. zamanlanmış tetikleme + elle test)
     aynı videoyu seçip iki kez paylaşmasını önlemek için basit bir Supabase
@@ -387,53 +470,117 @@ def acquire_lock(timeout_s: int = 90) -> bool:
     Supabase Storage'da PUT x-upsert bayrağından bağımsız her zaman
     üzerine yazıyor, test ederek doğrulandı). Kilit LOCK_STALE_SECONDS'tan
     eskiyse (önceki çalışma çökmüş demektir) devralınır; değilse kısa bir
-    süre beklenip tekrar denenir."""
-    url = f"{SUPABASE_URL}/storage/v1/object/{SUPABASE_BUCKET}/{LOCK_PATH}"
+    süre beklenip tekrar denenir.
+
+    IR-4: kilit okumaları CDN önbelleğini atlar (supabase_get) — aksi halde
+    kendi yazdığımız kilidi okuyunca eski token görülüp "bizim değil" sanılıyor,
+    bayat sayılıp silinip yeniden oluşturuluyor, döngü süre dolana dek
+    sürüyordu. Ayrıca: süre dolup False dönerken kendi oluşturduğumuz kilit
+    duruyorsa silinir."""
+    global _held_lock_token
+    url = _lock_url()
     token = f"{os.getpid()}-{random.randint(0, 1_000_000)}"
     deadline = time.time() + timeout_s
-    _lock_diag_logged = False
-    _lock_del_logged = False
+    diag_logged = False
+    del_logged = False
+    unverified_logged = False
+    created = False  # POST 2xx aldık ama sahipliği henüz doğrulayamadık
     while True:
         now = time.time()
         post = requests.post(
             url,
-            headers={**supabase_headers(), "Content-Type": "application/json", "x-upsert": "false"},
+            headers=supabase_write_headers(**{"x-upsert": "false"}),
             data=json.dumps({"locked_at": now, "token": token}).encode("utf-8"),
         )
+        wait = 5.0
         if post.status_code in (200, 201):
+            created = True
             # Yarış koşuluna karşı doğrulama: kilidi biz mi tutuyoruz?
-            check = requests.get(url, headers=supabase_headers())
-            if check.status_code == 200 and check.json().get("token") == token:
+            if _lock_verify_owner(url, token):
+                _held_lock_token = token
                 return True
+            if not unverified_logged:
+                log("UYARI: kilit oluşturuldu ama okumada token doğrulanamadı (3 deneme); yeniden denenecek.")
+                unverified_logged = True
         else:
-            r = requests.get(url, headers=supabase_headers())
-            if not _lock_diag_logged:
+            r, data = _lock_read(url)
+            if not diag_logged:
                 # Teşhis: kilit neden alınamıyor? (bir kez loglanır)
                 log(
                     f"Kilit teşhis: oluşturma HTTP {post.status_code}: {redact_secrets(post.text)[:300]} | "
                     f"okuma HTTP {r.status_code}: {redact_secrets(r.text)[:300]}"
                 )
-                _lock_diag_logged = True
-            locked_at = 0
-            if r.status_code == 200:
+                diag_logged = True
+            if data is not None and data.get("token") == token:
+                # Önceki turda oluşturup doğrulayamadığımız kendi kilidimiz.
+                _held_lock_token = token
+                return True
+            if r.status_code in (400, 404):
+                wait = 1.0  # kilit bu arada silinmiş; çabuk yeniden dene
+            elif r.status_code == 200:
                 try:
-                    locked_at = r.json().get("locked_at", 0)
-                except Exception:
-                    locked_at = 0
-            if now - locked_at > LOCK_STALE_SECONDS:
-                d = requests.delete(url, headers=supabase_headers())
-                if not _lock_del_logged:
-                    log(f"Kilit teşhis: bayat kilit silme HTTP {d.status_code}: {redact_secrets(d.text)[:300]}")
-                    _lock_del_logged = True
-                continue
+                    locked_at = float((data or {}).get("locked_at") or 0)
+                except (TypeError, ValueError):
+                    locked_at = 0.0
+                if now - locked_at > LOCK_STALE_SECONDS:
+                    d = requests.delete(url, headers=supabase_headers())
+                    if not del_logged:
+                        log(
+                            f"Kilit teşhis: bayat kilit ({now - locked_at:.0f} sn eski) silme "
+                            f"HTTP {d.status_code}: {redact_secrets(d.text)[:300]}"
+                        )
+                        del_logged = True
+                    if time.time() < deadline:
+                        continue
+            # başka durum (5xx vb.): kilidi silme, bekle
         if time.time() >= deadline:
+            if created:
+                _lock_cleanup_own(url, token)
             return False
-        time.sleep(5)
+        time.sleep(min(wait, max(0.5, deadline - time.time())))
 
 
 def release_lock() -> None:
-    url = f"{SUPABASE_URL}/storage/v1/object/{SUPABASE_BUCKET}/{LOCK_PATH}"
+    """Kilidi bırakır. Bu çalıştırma kilit almışsa YALNIZ dosyadaki token hâlâ
+    bizimkiyse siler: biz uzun sürdüğümüz için kilit "bayat" sayılıp başkası
+    devralmışsa onun kilidini silmeyiz. Token bilinmiyorsa ya da okunamıyorsa
+    eski davranış (koşulsuz sil) — kilit asla takılı kalmasın."""
+    global _held_lock_token
+    url = _lock_url()
+    token, _held_lock_token = _held_lock_token, None
+    if token is not None:
+        try:
+            r, data = _lock_read(url)
+        except Exception:  # noqa: BLE001
+            r, data = None, None
+        if r is not None and r.status_code in (400, 404):
+            return  # zaten yok
+        if data is not None and data.get("token") != token:
+            log("UYARI: kilit artık bize ait değil (bayat sayılıp devralınmış); başkasının kilidi silinmiyor.")
+            return
     requests.delete(url, headers=supabase_headers())
+
+
+def _log_lock_state() -> None:
+    """Kilit alınamadığında: kilit kimde, ne kadar eski, bayat mı? (gate logu)"""
+    try:
+        r, data = _lock_read(_lock_url())
+    except Exception as exc:  # noqa: BLE001
+        log(f"Kilit durumu okunamadı: {type(exc).__name__}")
+        return
+    if data is None:
+        log(f"Kilit durumu: okuma HTTP {r.status_code}, içerik çözülemedi.")
+        return
+    try:
+        age = time.time() - float(data.get("locked_at") or 0)
+    except (TypeError, ValueError):
+        log("Kilit durumu: locked_at geçersiz.")
+        return
+    stale = age > LOCK_STALE_SECONDS
+    log(
+        f"Kilit durumu: yaş {age:.0f} sn, bayat eşiği {LOCK_STALE_SECONDS} sn → "
+        + ("BAYAT (bir sonraki denemede devralınmalı)" if stale else "bayat değil (kilit gerçekten tutuluyor)")
+    )
 
 
 def upload_video(local_path: Path, remote_name: str) -> str:
@@ -1430,6 +1577,115 @@ def _load_daily(state: dict) -> dict:
     return daily
 
 
+# ---------- Bakım/teşhis: lock_selftest (IR-4) ----------
+# Gerçek lock.json / processed.json'a DOKUNMAZ; yalnızca state/lock-selftest.json
+# üzerinde, Supabase Storage okumalarının önbellekten eski içerik döndürüp
+# döndürmediğini iki yöntemle (önbelleksiz = yeni, önbellekli = eski) ölçer.
+
+LOCK_SELFTEST_PATH = "state/lock-selftest.json"
+_SELFTEST_HEADERS = ("cache-control", "age", "cf-cache-status", "etag", "last-modified")
+SELFTEST_POLL_MAX_SECONDS = 70
+SELFTEST_POLL_STEP_SECONDS = 5
+
+
+def _selftest_hdrs(r) -> str:
+    h = getattr(r, "headers", None) or {}
+    low = {str(k).lower(): v for k, v in h.items()}
+    return " ".join(f"{k}={low.get(k, '-')}" for k in _SELFTEST_HEADERS)
+
+
+def _selftest_read(url: str, cached: bool):
+    """cached=False: yeni yöntem (supabase_get). cached=True: ESKİ yöntem —
+    düz GET, önbellek atlatma yok → (token etiketi ya da None, yanıt)."""
+    r = requests.get(url, headers=supabase_headers()) if cached else supabase_get(url)
+    label = None
+    if r.status_code == 200:
+        try:
+            tok = (r.json() or {}).get("token")
+            label = str(tok).split("-", 1)[0] if tok else None
+        except Exception:  # noqa: BLE001
+            label = None
+    return label, r
+
+
+def _lock_selftest() -> bool:
+    url = f"{SUPABASE_URL}/storage/v1/object/{SUPABASE_BUCKET}/{LOCK_SELFTEST_PATH}"
+    run_id = uuid.uuid4().hex[:6]
+    results = []  # (aşama, yöntem, beklenen, dönen)
+
+    def tok(label: str) -> str:
+        return f"{label}-{run_id}"
+
+    def body(label: str) -> bytes:
+        return json.dumps({"locked_at": time.time(), "token": tok(label)}).encode("utf-8")
+
+    def check(stage: str, expected: Optional[str]) -> None:
+        for cached in (False, True):
+            got, r = _selftest_read(url, cached)
+            method = "önbellekli(eski)" if cached else "önbelleksiz(yeni)"
+            verdict = "GÜNCEL" if got == expected else "ESKİ/FARKLI"
+            results.append((stage, cached, expected, got))
+            log(
+                f"[lock_selftest] aşama={stage} okuma={method} HTTP={r.status_code} "
+                f"dönen={got} beklenen={expected} sonuç={verdict} {_selftest_hdrs(r)}"
+            )
+
+    def drop() -> int:
+        return requests.delete(url, headers=supabase_headers()).status_code
+
+    log(f"[lock_selftest] başladı (koşu {run_id}); yalnız {LOCK_SELFTEST_PATH} kullanılır, lock.json/processed.json'a dokunulmaz.")
+    try:
+        drop()
+        p = requests.post(url, headers=supabase_write_headers(**{"x-upsert": "false"}), data=body("A"))
+        log(f"[lock_selftest] A yazıldı (POST, Cache-Control={NO_CACHE_WRITE_VALUE}) HTTP={p.status_code}")
+        check("A-ilk-yazma", "A")
+
+        p = requests.put(url, headers=supabase_write_headers(**{"x-upsert": "true"}), data=body("B"))
+        log(f"[lock_selftest] B üzerine yazıldı (PUT upsert) HTTP={p.status_code}")
+        check("B-ustune-yazma", "B")
+
+        d = drop()
+        p = requests.post(url, headers=supabase_write_headers(**{"x-upsert": "false"}), data=body("C"))
+        log(f"[lock_selftest] C: sil(HTTP={d})+yaz(POST) HTTP={p.status_code}")
+        check("C-sil-yaz", "C")
+
+        d = drop()
+        old_hdrs = {**supabase_headers(), "Content-Type": "application/json", "x-upsert": "false"}
+        p = requests.post(url, headers=old_hdrs, data=body("D"))
+        log(f"[lock_selftest] D: sil(HTTP={d})+yaz(POST, Cache-Control BAŞLIĞI YOK = eski yazma) HTTP={p.status_code}")
+        check("D-eski-yazma-basligi", "D")
+
+        # Önbellekli okumanın güncele dönmesi ne kadar sürüyor?
+        got, _r = _selftest_read(url, True)
+        waited = 0
+        while got != "D" and waited < SELFTEST_POLL_MAX_SECONDS:
+            time.sleep(SELFTEST_POLL_STEP_SECONDS)
+            waited += SELFTEST_POLL_STEP_SECONDS
+            got, _r = _selftest_read(url, True)
+        if waited == 0:
+            log("[lock_selftest] önbellekli okuma baştan güncel döndü (bu nesne için önbellek etkisi yok).")
+        elif got == "D":
+            log(f"[lock_selftest] önbellekli okuma ~{waited} sn sonra güncele döndü.")
+        else:
+            log(f"[lock_selftest] önbellekli okuma {SELFTEST_POLL_MAX_SECONDS} sn sonra da ESKİ döndü (dönen={got}).")
+    finally:
+        d = drop()
+        log(f"[lock_selftest] test dosyası silindi (HTTP={d}).")
+    for cached in (False, True):
+        got, r = _selftest_read(url, cached)
+        log(
+            f"[lock_selftest] silme sonrası okuma={'önbellekli(eski)' if cached else 'önbelleksiz(yeni)'} "
+            f"HTTP={r.status_code} dönen={got} (beklenen: 404/400) {_selftest_hdrs(r)}"
+        )
+    fresh_ok = all(g == e for (_s, c, e, g) in results if not c)
+    stale_seen = any(g != e for (_s, c, e, g) in results if c)
+    log(
+        f"[lock_selftest] ÖZET: önbelleksiz okumalar hep güncel mi? {'EVET' if fresh_ok else 'HAYIR'} | "
+        f"önbellekli (eski yöntem) okuma eski içerik döndürdü mü? {'EVET' if stale_seen else 'HAYIR'}"
+    )
+    return fresh_ok
+
+
 def _gate() -> bool:
     """Ucuz ön kontrol (workflow'un "gate" işi): şu an paylaşım yapılacak mı?
 
@@ -1443,6 +1699,7 @@ def _gate() -> bool:
         return True  # elle tetikleme / bakım komutları her zaman çalışır
     if not acquire_lock(timeout_s=45):
         log("Başka bir çalıştırma sürüyor (kilit alınamadı), bu yoklama atlanıyor.")
+        _log_lock_state()
         return False
     try:
         state = load_state()
@@ -1457,6 +1714,15 @@ def _gate() -> bool:
 
 
 def main() -> None:
+    if os.environ.get("LOCK_SELFTEST", "false").strip().lower() in ("1", "true", "yes"):
+        # Bakım/teşhis: paylaşım yapmaz, gerçek kilit/durum dosyalarına dokunmaz.
+        _lock_selftest()
+        out = os.environ.get("GITHUB_OUTPUT")
+        if out and os.environ.get("GATE_ONLY", "false").strip().lower() in ("1", "true", "yes"):
+            with open(out, "a") as f:
+                f.write("post=false\n")  # ağır repost işi başlamasın
+        return
+
     if os.environ.get("GATE_ONLY", "false").strip().lower() in ("1", "true", "yes"):
         post = _gate()
         out = os.environ.get("GITHUB_OUTPUT")

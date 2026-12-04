@@ -35,6 +35,10 @@ on:
         description: "Bakım: hesaptaki tüm videoları kütüphaneye (GitHub release) indir, paylaşım yapmaz"
         type: boolean
         default: false
+      lock_selftest:
+        description: "Bakım: paylaşım yapmadan Supabase okuma önbelleği/kilit selftest'i (yalnız state/lock-selftest.json)"
+        type: boolean
+        default: false
       target_media_id:
         description: "Teşhis: belirli bir medya ID'sini ham veri + izlenme sayısıyla logla"
         type: string
@@ -70,6 +74,7 @@ env:
   RESET_CYCLE: ${{ inputs.reset_cycle || 'false' }}
   TARGET_MEDIA_ID: ${{ inputs.target_media_id || '' }}
   SYNC_LIBRARY: ${{ inputs.sync_library || 'false' }}
+  LOCK_SELFTEST: ${{ inputs.lock_selftest || 'false' }}
   # Dış zamanlayıcının çağrılarında "auto" gönderilir (script kendi
   # kendine karar verir); elle test ederken varsayılan "1"dir,
   # istenirse sabit bir sayı da girilebilir.
